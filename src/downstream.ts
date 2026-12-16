@@ -1,0 +1,501 @@
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+
+export const DEFAULT_GHOSTPROTOCOL_PATH =
+  "E:\\CCP\\EVE Frontier\\stillness\\bin64\\ghostprotocol.exe";
+
+export const DEFAULT_MUADDIB_PROGRAM = "muaddib";
+export const LEGACY_PROGRAM_NAME = "ghost-protocol-mcp";
+export const MUADDIB_PROGRAM_ENV = "MUADDIB_PROGRAM";
+
+export function resolveProgramName(
+  override?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  if (override && override.trim()) {
+    return override.trim();
+  }
+  const fromEnv = env[MUADDIB_PROGRAM_ENV]?.trim();
+  return fromEnv ? fromEnv : DEFAULT_MUADDIB_PROGRAM;
+}
+
+export function buildGhostProtocolArgs(
+  program?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
+  return ["--program", resolveProgramName(program, env), "mcp"];
+}
+
+export const GHOSTPROTOCOL_ARGS = [
+  "--program",
+  DEFAULT_MUADDIB_PROGRAM,
+  "mcp",
+] as const;
+
+/**
+ * Explicit trust-boundary allowlist of read-only `observe` tools named in
+ * docs/official-tools.md for composing our v1 tools.
+ *
+ * Excludes all action/mutating scopes (nav, ship, cargo, industry, character,
+ * build, combat, fleet, social, wallet, ui, player), all UI/tutorial mutators
+ * inside `observe` (answer_prompt, dismiss_keeper_message, restart_tutorial,
+ * skip_objective, skip_tutorial), all wallet/identity tools, and all
+ * other-player/position-exposing tools (list_ships, list_nearby, list_overview,
+ * list_beacons, list_visible_structures, list_markers, official get_ship_state).
+ */
+export const DOWNSTREAM_ALLOWLIST = Object.freeze([
+  "available_commands",
+  "get_guidance",
+  "get_map_info",
+  "get_rock_analysis",
+  "get_ship_stats",
+  "get_system_map",
+  "get_temperature",
+  "get_vitals",
+  "list_cargo",
+  "list_industry",
+  "list_landmarks",
+  "list_modules",
+  "list_objectives",
+  "list_recipes",
+  "list_sections",
+  "list_sites",
+  "list_targets",
+  "preview_recipe",
+  "show_info",
+] as const);
+
+export function resolveGhostProtocolPath(override?: string): string {
+  if (override && override.trim()) {
+    return override.trim();
+  }
+  const envPath = process.env.GHOSTPROTOCOL_PATH?.trim();
+  return envPath ? envPath : DEFAULT_GHOSTPROTOCOL_PATH;
+}
+
+export type AllowedDownstreamTool = (typeof DOWNSTREAM_ALLOWLIST)[number];
+
+const ALLOWLIST_SET: ReadonlySet<string> = new Set(DOWNSTREAM_ALLOWLIST);
+
+export const BRIDGE_ERROR_CODES = [
+  "capability_unavailable",
+  "api_disabled",
+  "not_connected",
+  "permission_denied",
+] as const;
+
+export type BridgeErrorCode = (typeof BRIDGE_ERROR_CODES)[number];
+
+export class BridgeError extends Error {
+  public readonly retryable = false as const;
+
+  constructor(
+    public code: BridgeErrorCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = "BridgeError";
+  }
+}
+
+export function isAllowedDownstreamTool(name: string): name is AllowedDownstreamTool {
+  return ALLOWLIST_SET.has(name);
+}
+
+export function assertAllowedDownstreamTool(
+  name: string,
+): asserts name is AllowedDownstreamTool {
+  if (!isAllowedDownstreamTool(name)) {
+    throw new BridgeError(
+      "permission_denied",
+      `Downstream tool "${name}" is blocked by the read-only allowlist.`,
+    );
+  }
+}
+
+export interface DownstreamCaller {
+  connect(): Promise<void>;
+  callTool<T = unknown>(
+    name: string,
+    args?: Record<string, unknown>,
+  ): Promise<T>;
+  close?(): Promise<void>;
+}
+
+export interface DownstreamClientOptions {
+  command?: string;
+  program?: string;
+  args?: readonly string[];
+  env?: Record<string, string>;
+  /** Optional transport override (e.g. InMemoryTransport in tests). */
+  transport?: Transport;
+}
+
+interface ExtractedError {
+  tokens: string[];
+  message: string;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  return null;
+}
+
+function tryParseJson(text: string): unknown {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
+    return undefined;
+  }
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return undefined;
+  }
+}
+
+function extractErrorDetails(input: unknown): ExtractedError {
+  const tokens: string[] = [];
+  let message = "";
+
+  const collectRecord = (rec: Record<string, unknown>) => {
+    for (const key of ["code", "reason", "game_error", "error_code"]) {
+      if (typeof rec[key] === "string" && rec[key]) {
+        tokens.push(rec[key].toLowerCase());
+      }
+    }
+    if (typeof rec.error === "string" && rec.error) {
+      tokens.push(rec.error.toLowerCase());
+      if (!message) message = rec.error;
+    } else {
+      const nestedErr = asRecord(rec.error);
+      if (nestedErr) collectRecord(nestedErr);
+    }
+    const nestedDetail = asRecord(rec.detail);
+    if (nestedDetail) collectRecord(nestedDetail);
+    if (typeof rec.message === "string" && rec.message) {
+      message = rec.message;
+    }
+  };
+
+  if (input instanceof Error) {
+    const errWithCode = input as Error & { code?: unknown; data?: unknown };
+    if (typeof errWithCode.code === "string" || typeof errWithCode.code === "number") {
+      tokens.push(String(errWithCode.code).toLowerCase());
+    }
+    const parsed = tryParseJson(input.message);
+    const parsedRec = asRecord(parsed);
+    if (parsedRec) {
+      collectRecord(parsedRec);
+    }
+    if (!message) message = input.message;
+    const dataRec = asRecord(errWithCode.data);
+    if (dataRec) collectRecord(dataRec);
+  } else if (typeof input === "string") {
+    const parsed = tryParseJson(input);
+    const parsedRec = asRecord(parsed);
+    if (parsedRec) {
+      collectRecord(parsedRec);
+    }
+    if (!message) message = input;
+  } else {
+    const rec = asRecord(input);
+    if (rec) {
+      collectRecord(rec);
+    }
+    if (!message) message = String(input);
+  }
+
+  return { tokens, message: message || "Downstream request failed." };
+}
+
+function classifyErrorCode(tokens: string[], message: string): BridgeErrorCode {
+  const haystack = `${tokens.join(" ")} ${message.toLowerCase()}`;
+
+  // Kill-switch / API disabled server-side takes precedence — never retry.
+  if (
+    tokens.some((t) =>
+      [
+        "api_disabled",
+        "kill_switch",
+        "kill-switch",
+        "external_programs_disabled",
+        "server_disabled",
+      ].includes(t),
+    ) ||
+    /\b(api_disabled|api disabled|kill[_ -]?switch|disabled server-side|external_programs_disabled)\b/.test(
+      haystack,
+    )
+  ) {
+    return "api_disabled";
+  }
+
+  // Permission / pairing refusal — Deny ends the session's asking.
+  if (
+    tokens.some((t) =>
+      [
+        "permission_denied",
+        "scope_denied",
+        "not_paired",
+        "not_allowed",
+        "access_denied",
+        "denied",
+        "revoked",
+      ].includes(t),
+    ) ||
+    /\b(permission_denied|scope_denied|not_paired|not allowed|access denied|revoked)\b/.test(
+      haystack,
+    )
+  ) {
+    return "permission_denied";
+  }
+
+  // Connection / transport / client lifecycle errors.
+  if (
+    tokens.some((t) =>
+      [
+        "not_connected",
+        "no_client",
+        "pipe_error",
+        "disconnected",
+        "no_character",
+        "not_in_game",
+        "enoent",
+        "epipe",
+        "econnrefused",
+        "econnreset",
+      ].includes(t),
+    ) ||
+    /\b(not_connected|no_client|pipe_error|disconnected|no_character|not_in_game|connection closed|not connected|transport closed|enoent|epipe|spawn)\b/.test(
+      haystack,
+    )
+  ) {
+    return "not_connected";
+  }
+
+  // Everything else (no_ship, ship_not_loaded, protocol_mismatch, unknown_*,
+  // game_error, refused, removed, malformed response) maps to capability_unavailable.
+  return "capability_unavailable";
+}
+
+export function mapDownstreamError(error: unknown, context?: string): BridgeError {
+  if (error instanceof BridgeError) {
+    return error;
+  }
+  const { tokens, message } = extractErrorDetails(error);
+  const code = classifyErrorCode(tokens, message);
+  const formatted =
+    context && !message.includes(context) ? `${context}: ${message}` : message;
+  return new BridgeError(code, formatted);
+}
+
+function extractTextFromCallResult(
+  result: Awaited<ReturnType<Client["callTool"]>>,
+): string | null {
+  if ("content" in result && Array.isArray(result.content)) {
+    const textParts = result.content
+      .filter(
+        (item): item is { type: "text"; text: string } =>
+          typeof item === "object" &&
+          item !== null &&
+          item.type === "text" &&
+          typeof item.text === "string",
+      )
+      .map((item) => item.text);
+    if (textParts.length > 0) {
+      return textParts.join("\n");
+    }
+  }
+  return null;
+}
+
+export class DownstreamClient implements DownstreamCaller {
+  private readonly command: string;
+  private readonly args: string[];
+  private readonly env?: Record<string, string>;
+  private readonly injectedTransport?: Transport;
+
+  private client: Client | null = null;
+  private transport: Transport | null = null;
+  private connected = false;
+  private sessionDeniedMessage: string | null = null;
+  private apiDisabledMessage: string | null = null;
+
+  constructor(options: DownstreamClientOptions = {}) {
+    this.command = resolveGhostProtocolPath(options.command);
+    this.args = options.args
+      ? [...options.args]
+      : buildGhostProtocolArgs(options.program, options.env ?? process.env);
+    this.env = options.env;
+    this.injectedTransport = options.transport;
+  }
+
+  getSpawnArgs(): readonly string[] {
+    return [...this.args];
+  }
+
+  private assertSessionOpen(): void {
+    if (this.apiDisabledMessage !== null) {
+      throw new BridgeError("api_disabled", this.apiDisabledMessage);
+    }
+    if (this.sessionDeniedMessage !== null) {
+      throw new BridgeError("permission_denied", this.sessionDeniedMessage);
+    }
+  }
+
+  private recordTerminalError(err: BridgeError, rawDetails?: ExtractedError): void {
+    if (err.code === "api_disabled") {
+      this.apiDisabledMessage = err.message;
+      this.connected = false;
+      return;
+    }
+    if (err.code === "permission_denied") {
+      // Pairing denial / revocation ends asking for the rest of the session.
+      const tokens = rawDetails?.tokens ?? [];
+      const isPairingDenial =
+        tokens.includes("not_paired") ||
+        tokens.includes("permission_denied") ||
+        tokens.includes("denied") ||
+        tokens.includes("revoked") ||
+        !tokens.includes("scope_denied");
+      if (isPairingDenial) {
+        this.sessionDeniedMessage = err.message;
+        this.connected = false;
+      }
+    }
+  }
+
+  async connect(): Promise<void> {
+    this.assertSessionOpen();
+    if (this.connected && this.client) {
+      return;
+    }
+
+    const transport =
+      this.injectedTransport ??
+      new StdioClientTransport({
+        command: this.command,
+        args: this.args,
+        env: this.env,
+        stderr: "pipe",
+      });
+
+    const client = new Client({
+      name: "muaddib",
+      version: "1.0.0-rc.2",
+    });
+
+    transport.onclose = () => {
+      this.connected = false;
+    };
+
+    try {
+      await client.connect(transport);
+      this.client = client;
+      this.transport = transport;
+      this.connected = true;
+    } catch (e) {
+      const mapped = mapDownstreamError(e, "Failed to connect to Ghost Protocol");
+      this.recordTerminalError(mapped, extractErrorDetails(e));
+      this.connected = false;
+      this.client = null;
+      this.transport = null;
+      try {
+        await transport.close();
+      } catch {
+        // Ignore cleanup failure after failed connect.
+      }
+      throw mapped;
+    }
+  }
+
+  async callTool<T = unknown>(
+    name: string,
+    args: Record<string, unknown> = {},
+  ): Promise<T> {
+    // Enforce the read-only trust boundary before touching any transport.
+    assertAllowedDownstreamTool(name);
+    this.assertSessionOpen();
+
+    if (!this.connected || !this.client) {
+      throw new BridgeError(
+        "not_connected",
+        "Downstream Ghost Protocol client is not connected.",
+      );
+    }
+
+    let result: Awaited<ReturnType<Client["callTool"]>>;
+    try {
+      result = await this.client.callTool({ name, arguments: args });
+    } catch (e) {
+      const mapped = mapDownstreamError(e, `Downstream call "${name}" failed`);
+      this.recordTerminalError(mapped, extractErrorDetails(e));
+      throw mapped;
+    }
+
+    const text = extractTextFromCallResult(result);
+
+    if ("isError" in result && result.isError) {
+      const raw = text ?? JSON.stringify(result);
+      const mapped = mapDownstreamError(raw, `Downstream tool "${name}" refused`);
+      this.recordTerminalError(mapped, extractErrorDetails(raw));
+      throw mapped;
+    }
+
+    if (text !== null) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        throw new BridgeError(
+          "capability_unavailable",
+          `Downstream tool "${name}" returned non-JSON output.`,
+        );
+      }
+
+      const rec = asRecord(parsed);
+      if (rec && "error" in rec && rec.error && Object.keys(rec).every((k) =>
+        ["error", "code", "reason", "message"].includes(k),
+      )) {
+        const mapped = mapDownstreamError(rec, `Downstream tool "${name}" refused`);
+        this.recordTerminalError(mapped, extractErrorDetails(rec));
+        throw mapped;
+      }
+
+      return parsed as T;
+    }
+
+    if ("structuredContent" in result && result.structuredContent !== undefined) {
+      return result.structuredContent as T;
+    }
+
+    throw new BridgeError(
+      "capability_unavailable",
+      `Downstream tool "${name}" returned an empty response.`,
+    );
+  }
+
+  async close(): Promise<void> {
+    this.connected = false;
+    const client = this.client;
+    const transport = this.transport;
+    this.client = null;
+    this.transport = null;
+    if (client) {
+      try {
+        await client.close();
+      } catch {
+        // Ignore close errors during shutdown.
+      }
+    }
+    if (transport) {
+      try {
+        await transport.close();
+      } catch {
+        // Ignore close errors during shutdown.
+      }
+    }
+  }
+}

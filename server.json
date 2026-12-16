@@ -1,0 +1,65 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.OWNER/muaddib-mcp",
+  "title": "Muad'Dib (PLACEHOLDER — replace OWNER before registry submit)",
+  "description": "It sees. It warns. It never flies your ship. Local-only, observe-only MCP layer over EVE Frontier's official Ghost Protocol server.",
+  "version": "1.0.0-rc.2",
+  "repository": {
+    "url": "https://github.com/OWNER/muaddib-mcp",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "muaddib-mcp",
+      "version": "1.0.0-rc.2",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "GHOSTPROTOCOL_PATH",
+          "description": "Optional path to local EVE Frontier ghostprotocol.exe if installed outside the default E:\\CCP path.",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "MUADDIB_PROGRAM",
+          "description": "Optional Ghost Protocol pairing program name override (default: 'muaddib').",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "MUADDIB_JOURNAL",
+          "description": "Optional opt-in local journal flag. Set to '1' to append sanitized JSONL entries to ~/.muaddib/journal.jsonl (off by default).",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "MUADDIB_PLUGINS",
+          "description": "Optional opt-in local plugin loader flag. Set to '1' to load allowlist-enforced read-only JS plugins from ~/.muaddib/plugins/ (off by default).",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "MUADDIB_ACTIONS",
+          "description": "Optional opt-in v2 action tools flag. Set to '1' to register confirmation-gated action tools (craft, raise_shield, preview-only mine) over separate muaddib-actions pairing (off by default).",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "MUADDIB_ACTION_PROGRAM",
+          "description": "Optional Ghost Protocol action pairing program name override when MUADDIB_ACTIONS=1 (default: 'muaddib-actions').",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "MUADDIB_FUEL_RESERVE_MIN",
+          "description": "Optional fuel reserve safety stop threshold in minutes for v2 action tools (default: 30).",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    }
+  ]
+}

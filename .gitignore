@@ -1,0 +1,21 @@
+# Dependencies & build output
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Local opt-in Muad'Dib runtime data (never commit journal or local plugins)
+.muaddib/
+journal.jsonl
+*.jsonl
+plugins/
+
+# Logs, packs, and OS/editor artifacts
+*.log
+*.tgz
+.DS_Store
+Thumbs.db

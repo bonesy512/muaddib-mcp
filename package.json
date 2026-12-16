@@ -1,0 +1,53 @@
+{
+  "name": "muaddib-mcp",
+  "version": "1.0.0-rc.2",
+  "mcpName": "io.github.OWNER/muaddib-mcp",
+  "description": "Muad'Dib — It sees. It warns. It never flies your ship. Local-only, observe-only MCP layer over EVE Frontier's Ghost Protocol.",
+  "keywords": [
+    "mcp",
+    "eve-frontier",
+    "ghost-protocol",
+    "muaddib"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/OWNER/muaddib-mcp.git"
+  },
+  "type": "module",
+  "bin": {
+    "muaddib-mcp": "dist/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md",
+    "docs",
+    "examples"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsx src/index.ts",
+    "start": "node dist/index.js",
+    "test": "tsx --test src/tools.test.ts src/conformance.test.ts",
+    "preflight": "node scripts/preflight.mjs",
+    "prepublishOnly": "npm run build && npm test"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0",
+    "zod": "^3.23.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.0.0",
+    "typescript": "^5.6.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

@@ -1,0 +1,106 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- **CLI `validate` boarded-ship harness (`node dist/index.js validate [--mock] [--json]`, `src/validate.ts`, `src/index.ts`):** Runs every registered read-only Muad'Dib tool once (strictly read-only, zero mutating calls), prints per-tool pass/fail, latency, and response keys, checks for forbidden identity/coordinate leaks, and compares allowlisted downstream payloads (`get_vitals`, `get_temperature`, `list_modules`, `list_industry`, `list_cargo`, `list_targets`, `list_objectives`) against `docs/official-tools.md` expectations to flag missing required keys or new/undocumented keys; exits `0` only if all pass.
+- **`get_briefing` read-only daily briefing tool (`src/briefing.ts`, `src/tools.ts`, `src/resources.ts`):** One-call briefing composing `advise`, active objectives, near-miss crafting schemas (fuel excluded), and opt-in local journal `watch_alert` patterns into a compact 30-second narratable summary (`headline`, `ship_snapshot`, `urgent_alerts`, `top_actions`, `objectives_summary`, `near_miss_crafting`, `journal_patterns`, `talking_points`). Brings the read-only surface to 14 tools (all annotated `readOnlyHint: true`, conformance-tested).
+- **i18n-ready CLI strings catalog (`src/strings.ts`):** Extracted user-facing English (`en`) CLI strings for `doctor`, `setup` (default, `--client`, `--actions`), and `watch` alerts into a structured, frozen catalog with `interpolate` and `resolveLocale` fallback (`MUADDIB_LOCALE`, default `en`), preserving byte-for-byte CLI outputs (verified by automated tests).
+
+## [1.0.0-rc.2] - 2026-12-16
+
+Release candidate 2 adds **design-gated, opt-in V2 action tools** (strictly **off by default** behind `MUADDIB_ACTIONS=1`) and incorporates live read-only dry-run schema validation findings. All 13 read-only tools, schemas, and the default `muaddib` (`--scopes observe`) experience remain completely unchanged.
+
+### Added
+
+- **V2 design-gated action tools (`MUADDIB_ACTIONS=1`, default OFF; `src/actions-downstream.ts`, `src/actions.ts`, `src/tools.ts`, `docs/V2-ACTIONS.md`):**
+  - **Separate action pairing (`muaddib-actions`):** Isolated `ActionDownstreamClient` spawned only when `MUADDIB_ACTIONS=1` (override program via `MUADDIB_ACTION_PROGRAM`); per-feature `industry` / `ship` scopes only (`wallet`, `combat`, `fleet`, `social`, `build` never requested). Read-only `muaddib` pairing and all 13 read-only tool schemas remain untouched; action tools are not registered when disabled.
+  - **Frozen `ACTION_ALLOWLIST` & permanent bans:** Only `activate_module`, `collect_output`, `set_module_online`, `start_job`, and `stop_job` are permitted in `ACTION_ALLOWLIST`, verified by conformance tests in `src/conformance.test.ts`. `self_destruct`, `jettison`, `delete_crown`, and `sever_connection` are permanently banned in code and rejected first in both allowlists.
+  - **Confirmation gate & safety stops:** Every action tool defaults to a dry-run preview unless `confirm: true` is passed. Code-enforced safety stops (`overheat`, `low_hull` `< 50%`, `fuel_below_reserve` configurable via `MUADDIB_FUEL_RESERVE_MIN` default `30` min, and `hostile_lock` / `under_attack` via live-confirmed `list_targets.targeted_by` and `list_targets.attacking_me` counts) run before every action and during job wait loops, aborting with `retryable: false` and zero retries.
+  - **`craft(target, quantity=1, confirm=false)`:** Dry-run returns full `plan_craft` plan, non-fuel inputs, fuel impact, and safety check; confirmed mode executes one job at a time (`start_job`, safety-checked `job.state` completion poll, `collect_output`, best-effort `stop_job` on mid-craft safety abort) and explicitly passes only non-fuel (`is_fuel !== true`) `item_ids`.
+  - **`raise_shield(confirm=false)`:** Dry-run previews fitted Displacement Shield status (`online`, `active`, `can_activate`, `ready`, `power_switch`, `slot_online`, `offline_reason`, plus HUD slot lag notes) and `fuel_minutes_left` endurance (`estimate`); confirmed mode activates via `set_module_online` / `activate_module` (`ship` scope) when supported, or returns `capability_unavailable` cleanly without UI/keybind hacks when no shield is fitted or `power_switch=false && can_activate=false`.
+  - **`mine(confirm=false)` (preview-only):** Ships strictly as `preview_only` (even when `confirm: true`), reporting mining modules, cargo readiness, fuel estimate, safety stops, and a manual checklist—because EF Helper-style beam-collision and turret-heat stops (`get_beam_state`, `get_beam_end`, `list_collision_objects`, `get_collision_shapes`, `list_nearby`) cannot be observed inside Muad'Dib's frozen 19-tool read-only allowlist.
+  - **CLI & resource support:** `node dist/index.js setup --actions` prints copy-paste `muaddib-actions` pairing commands and opt-in config; `doctor` reports action pairing status separately (read-only `available_commands` probe when `MUADDIB_ACTIONS=1`, inert when off); `muaddib://safety` includes the `v2_actions` summary.
+- **Live dry-run validation & publish prep:** Captured live `list_targets` keys (`active`, `attacking_me`, `health`, `locked`, `locking`, `targeted_by`), tightened `src/actions.ts` (`attacking_me`, `list_industry` `job.state`, `list_modules` `ready`/`slot_online`/`offline_reason`) and mock/test fixtures, recorded the live `no_ship` validation honestly in `docs/V2-ACTIONS.md`, hardened `.gitignore`, and added initial commit message, repo description, and GitHub topics drafts to `docs/RELEASE.md`.
+
+## [1.0.0-rc.1] - 2026-12-16
+
+Release candidate 1 for **Muad'Dib (`muaddib-mcp`)** — *"It sees. It warns. It never flies your ship."* Strictly local-only, free (MIT), and `observe`-only over EVE Frontier's official Ghost Protocol client (`ghostprotocol.exe`), with an immutable 19-tool read-only downstream allowlist.
+
+### Release Candidate Summary
+
+- **13 strictly read-only MCP tools** (`readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`): `get_ship_state`, `get_system_scan`, `get_inventory`, `get_schemas`, `get_objectives`, `analyze_material`, `get_status`, `plan_craft`, `plan_session`, `safe_to_log_off`, `advise`, `compare_materials`, and `plan_route`.
+- **4 MCP prompts:** `morning-briefing`, `safe-to-log-off`, `crafting-plan`, and `material-hunt`.
+- **3 read-only MCP resources:** `muaddib://status`, `muaddib://tools`, and `muaddib://safety`.
+- **4 local CLI subcommands:** `doctor` (4 ordered read-only checks plus journal and plugin status), `setup` (default guide plus `--client` presets for `antigravity`, `claude-desktop`, `claude-code`, `cursor`, `vscode`, and `ollama`), `watch` (`--interval`, `--mock` thermal ramp, opt-in `--notify` critical desktop/terminal alerts), and `journal` (`--tail`, `--off`, opt-in via `MUADDIB_JOURNAL=1`).
+- **Opt-in local Plugin API (`MUADDIB_PLUGINS=1`, default off):** Loads local `.mjs`/`.js` plugins from `~/.muaddib/plugins/` with a frozen `ctx` (`callDownstream` locked to the same 19-tool allowlist + `stripForbiddenFields`), `plugin_<name>_<tool>` namespacing, forced `readOnly` annotations, and per-plugin error isolation.
+- **Trust & contract conformance suite (`src/conformance.test.ts`):** Verified on every `npm test` and `npm run preflight` run alongside `src/tools.test.ts`.
+
+### Changed
+
+- **Pairing program renamed from `ghost-protocol-mcp` to `muaddib`:** Updated default Ghost Protocol spawn args (`["--program", "muaddib", "mcp"]`), `setup` PowerShell pair command, `doctor` fix instructions, `muaddib://safety`, and documentation. Added `MUADDIB_PROGRAM` environment override for custom names, and updated `doctor` `not_paired` guidance to display both the new `muaddib` pair command and a note that older `ghost-protocol-mcp` pairings can be revoked in **Settings > GHOST PROTOCOL**.
+- **Updated `morning-briefing` MCP prompt (`src/prompts.ts`):** Now instructs the AI to call `advise` alongside `get_status` to present deterministic ranked actions with critical alerts first.
+- **Updated `safe-to-log-off` MCP prompt (`src/prompts.ts`):** Now instructs the AI to call `safe_to_log_off` alongside `get_status` and preserve `estimate` labels and `uncertainty_note`.
+
+### Added
+
+- **Release candidate preflight script (`scripts/preflight.mjs`, `npm run preflight`):** Runs `build`, `test`, relative markdown link verification, `npm pack --dry-run`, and a repo secret/path audit using Node.js builtins only, printing a summary table.
+- **Launch announcement drafts (`docs/ANNOUNCE.md`):** Honest, builder-voice drafts for X/Twitter (5-post thread), Reddit/forum, and Discord.
+- **`compare_materials` read-only tool (`src/materials.ts`, `src/bridge.ts`, `src/tools.ts`):** Compares a Digital Chemistry `property` across cargo stacks (capped `show_info` fan-out) and optionally nearby analyzed rocks (`list_targets` + `get_rock_analysis`), returning a ranked table with verified cargo values always sorted ahead of uncertain rock SNR bands (`uncertain: true`), explicit `uncertainty_note` / `ranking_note`, and unscanned rock reporting without inventing values.
+- **`plan_route` read-only navigation tool (`src/route.ts`, `src/tools.ts`):** Composes `get_system_scan` (landmarks and sites) with ship fuel, heat, hull, and Torch/Cast modules (`list_modules`), returning `destination_match` or `closest_matches` (never inventing routes), honest `distance_km` (`null` when unknown), `cast_readiness`, `fuel_estimate` labeled `estimate`, `hazards[]`, and `checklist[]` with zero coordinates.
+- **Opt-in local Plugin API (`src/plugin.ts`, `docs/PLUGINS.md`):** Disabled by default (`MUADDIB_PLUGINS=1` to opt in); loads local `.mjs`/`.js` plugins from `~/.muaddib/plugins/` exporting `{ name, tools }`, registers tools as `plugin_<name>_<tool>` with forced `readOnly` annotations and output sanitization, exposes a frozen `ctx` with only allowlist-enforced `callDownstream` (immutable 19-tool allowlist) and `stripForbiddenFields`, isolates per-plugin load/runtime errors, and reports plugin status and loaded count in `doctor` and `muaddib://safety`.
+- **Client setup presets (`setup --client <name>`, `src/setup.ts`, `src/index.ts`):** Prints exact config snippet and file path for `antigravity`, `claude-desktop`, `claude-code`, `cursor`, `vscode`, and `ollama`, while leaving default `setup` unchanged.
+- **`advise` deterministic ranked-action tool (`src/advise.ts`, `src/tools.ts`):** Composes `get_status`, `safe_to_log_off`, `get_objectives`, optional `plan_session(goal)`, and opt-in local journal `watch_alert` history into ranked `actions[]` (`{ rank, severity, action, why, tool_hint }`) and `summary` (critical alerts first, log-off risks and recurring risk patterns next, crafting opportunities next, objective steps last; every action traces directly to a datum).
+- **Opt-in `watch --notify` critical alert notifications (`src/watch.ts`, `src/index.ts`):** On critical alerts when `--notify` is passed, invokes Windows PowerShell `BurntToast` if available (passing title/body via environment variables, zero new dependencies), falling back silently to console bell + terminal title flash; failures never interrupt polling.
+- **`safe_to_log_off` read-only tool (`src/logoff.ts`, `src/bridge.ts`, `src/tools.ts`):** Evaluates pre-logoff readiness for `offline_hours` (default `8`) using allowlisted `ship_state` + lightweight `list_cargo` (zero `show_info` fan-out), computing displacement shield fuel endurance (`fuel_minutes_left`, explicitly labeled `estimate`), heat trend risk (internal and ambient temperature vs `overheat_at_k`), hull state, and non-fuel cargo at risk into `verdict` (`safe` | `risky` | `unsafe`), `reasons[]`, `checklist[]`, and an honest `uncertainty_note` without claiming certainty telemetry does not support.
+
+## [0.4.0] - 2026-12-16
+
+### Changed
+
+- **Project rebrand to Muad'Dib (`muaddib-mcp`):** Updated package name to `muaddib-mcp`, display name to **Muad'Dib**, and tagline to *"It sees. It warns. It never flies your ship."* Rewrote `docs/ROADMAP.md` and updated `docs/FAQ.md` around the observe-only, local, free wedge. Ghost Protocol program pairing name stays `ghost-protocol-mcp` for now.
+
+### Added
+
+- **Trust & contract conformance suite (`src/conformance.test.ts`):** Wired into `npm test` to assert `DOWNSTREAM_ALLOWLIST` equals the exact documented 19 tools, every allowlisted tool exists in `docs/official-tools.md` under `observe` without mutating warnings, none of the known mutating commands (`self_destruct`, `jettison`, `warp_to`, `start_mining`, `start_job`, `answer_prompt`, `skip_objective`, `delete_crown`, `sever_connection`, `jump`, `jump_gate`) are allowlisted, all 9 Muad'Dib tools carry `readOnly` annotations, and error contract codes are strictly the four documented codes (`capability_unavailable`, `api_disabled`, `not_connected`, `permission_denied`) with `retryable: false`.
+- **Release & MCP Registry preparation:** Added MIT `LICENSE`, `package.json` `files` / `publishConfig` (`provenance: true`) / `prepublishOnly` (`npm run build && npm test`) / `mcpName` placeholder, draft `server.json` for the official MCP Registry, and `docs/RELEASE.md` step-by-step publish checklist.
+- **MCP Prompts (`src/prompts.ts`):** Registered four read-only prompts (`morning-briefing`, `safe-to-log-off`, `crafting-plan`, and `material-hunt`) with typed string arguments (`offline_hours`, `target`/`quantity`, `property`/`target`) returning templated user messages instructing the AI which Muad'Dib tools to call while putting alerts first, never inventing yields, and never counting fuel as an ingredient.
+- **MCP Resources (`src/resources.ts`):** Registered three read-only `application/json` resources (`muaddib://status`, `muaddib://tools`, and `muaddib://safety`) sanitized with `stripForbiddenFields` and strictly compliant with the 19-tool `observe` allowlist.
+- **Opt-in local journal (`src/journal.ts`) & CLI `journal` command:** Disabled by default; when `MUADDIB_JOURNAL=1`, appends sanitized timestamped JSONL entries (status snapshots on `watch` alerts, `plan_craft` targets, and `plan_session` goals) to `~/.muaddib/journal.jsonl` without coordinates, character/ship names, or other-player data. Added `node dist/index.js journal [--tail 20]`, `node dist/index.js journal --off`, and journal status reporting in `doctor`.
+- **`plan_craft` multi-step crafting planner tool** (`src/planner.ts`, `src/bridge.ts`, `src/tools.ts`): resolves recipes for `target` and `quantity` (default `1`) across ship facilities via allowlisted `list_industry`, `list_recipes`, `list_cargo`, and `preview_recipe`; selects the recipe with fewest missing inputs while listing `alternatives`; recursively expands producible inputs up to depth 4 with cycle detection; subtracts non-fuel cargo (`is_fuel: true` strictly excluded); aggregates raw leaves into `shopping_list`; sums `total_time_seconds`; reports offline facilities, unknown input shapes, cycles, and depth limits in `blockers[]`; and marks non-previewed yields explicitly as `estimate` rather than fabricating yields. Updated `examples/crafting-planner.md` to use `plan_craft`.
+- **`plan_session` goal-driven session planner tool** (`src/planner.ts`, `src/tools.ts`): matches a free-text `goal` against active objectives and known schema targets, composing `get_status`, `plan_craft`, and `get_objectives` into `current_alerts`, `goal_state` (`have` / `missing` / `producible`), `ordered_next_steps`, and ship `safety_notes` (heat, fuel hours, cargo space); returns `closest_matches` without fabricating a plan when unmatched.
+- **CLI `watch` command** (`node dist/index.js watch [--interval 15] [--mock]`, `src/watch.ts`): polls allowlisted `get_vitals` and `get_temperature` on an interval, prints timestamped edge-triggered alerts to stdout (heat over `overheat_at_k`, fuel under 2 hours then under 30 minutes, hull drops, cargo over 90% full) once per crossing with automatic re-arming on recovery, exits cleanly on Ctrl+C, prints the doctor fix and exits `1` without retrying on terminal refusals (`api_disabled`, `not_paired`), and includes a `--mock` heat ramp simulation.
+- **CLI `setup` command** (`node dist/index.js setup`, `src/setup.ts`): prints copy-paste setup steps (enable Allow external programs, PowerShell `--scopes observe` pair command with `"Your Character Name"` placeholder, resolved local MCP config JSON for Antigravity, Claude Desktop, and Cursor, and `doctor` verification command) without pairing, writing files, or calling downstream; exits `0`.
+- **CLI `doctor` command** (`node dist/index.js doctor`, `src/doctor.ts`): runs four read-only checks in order (`ghostprotocol.exe` exists at `GHOSTPROTOCOL_PATH` or default path, game client and character registered via `available_commands`, `observe` scope pairing via `list_objectives`, and ship boarded via `get_vitals`), prints plain-English fixes for each failure mode (`not_paired`, `no_client`, `api_disabled`, `no_ship`), and exits `0` only if all checks pass.
+- **`get_status` read-only briefing tool** (`src/status.ts`, `src/tools.ts`): composes `get_ship_state`, `get_objectives`, and `get_schemas({ max_missing: 2 })` into a single briefing object with deterministic in-code `alerts[]` (overheat over threshold, fuel under 2 hours, hull under 50%, cargo over 90% full), ship summary, top objectives, and near-miss schemas.
+- **Copilot prompt recipes** (`examples/`): `morning-briefing.md`, `crafting-planner.md`, and `material-hunt.md`.
+- **GitHub Actions CI** (`.github/workflows/ci.yml`): runs `npm ci`, `npm run build`, and `npm test` on `push` and `pull_request` across Node 20 and Node 22.
+- **Community & reference documentation**: `CONTRIBUTING.md`, `.github/ISSUE_TEMPLATE/` (`bug_report.md`, `feature_request.md`), `docs/ROADMAP.md`, `docs/TOOLS.md`, `docs/ARCHITECTURE.md`, and `docs/FAQ.md`.
+- Added read-only `available_commands` (`observe` scope, `api` group) to `DOWNSTREAM_ALLOWLIST` (now 19 read-only `observe` tools).
+
+## [0.1.0] - 2026-12-16
+
+Initial read-only v1 release of `ghost-protocol-mcp`. Action tools (mining, crafting, fitting, navigation, shield control) are intentionally excluded from v1.
+
+### Added
+
+- **Six read-only v1 MCP tools** (`src/tools.ts`, `src/bridge.ts`):
+  - `get_ship_state` — composes `get_vitals`, `list_modules`, `get_ship_stats`, `list_sections`, and `get_temperature`, computes `hull_percent`, infers module slots, and strips `ship_name` and all spatial coordinate fields.
+  - `get_system_scan` — composes `list_landmarks`, `get_map_info`, and optional `list_sites` (`include_sites`), converts distances from metres to `distance_km` (preserving `null`), excludes player structures, ships, and beacons, and recursively strips coordinates.
+  - `get_inventory` — composes `list_cargo` with per-stack `show_info({ item_id })` Digital Chemistry properties, supports client-side `property_filter`, and caps fan-out at 100 stacks with a `truncated` flag.
+  - `get_schemas` — composes `list_industry`, `list_recipes` (`only_runnable: false`), `preview_recipe`, and `list_cargo` with strict `is_fuel` exclusion, `max_missing` near-miss ranking, `target` filtering, 1-level multi-step producible-input notes, and safe handling of `qualifying_types` and `per_run_m3` inputs.
+  - `get_objectives` — maps `list_objectives` (`tasks[].title` to `label`, `completed` to `done`) without HUD markers or coordinates.
+  - `analyze_material` — supports hold items by name (`list_cargo` + `show_info` + online Processor refine `preview_recipe` yields, or `yields: null` with a reason) and rocks by target ID (`get_rock_analysis` returning raw `low`/`high` property bands with explicit uncertainty notes, `analyzed: 0` unscanned handling, and clean `not_a_rock` errors).
+- **Downstream Ghost Protocol MCP client** (`src/downstream.ts`):
+  - Spawns local `ghostprotocol.exe` (`--program ghost-protocol-mcp mcp`) via `@modelcontextprotocol/sdk`'s `StdioClientTransport`, configurable via `GHOSTPROTOCOL_PATH` (defaulting to `E:\CCP\EVE Frontier\stillness\bin64\ghostprotocol.exe`).
+  - Enforces an explicit 18-tool read-only `DOWNSTREAM_ALLOWLIST` before any call reaches the transport.
+  - Maps downstream refusals and nested `game_error` / `detail.reason` envelopes to `{ error: { code, message, retryable: false } }` across `capability_unavailable`, `api_disabled`, `not_connected`, and `permission_denied`, with session latching on player denial and server-side kill-switch.
+- **Offline `--mock` mode** (`MockBridge`) serving fixture responses with no downstream process spawn.
+- **Official tool surface inventory & gap analysis** in `docs/official-tools.md` covering all 301 tools exposed by `eve-frontier`.
+- **Automated `node:test` test suite** (`src/tools.test.ts`) verifying allowlist enforcement, output sanitization, error mapping and latching, fan-out capping, fuel exclusion, near-miss ranking, producible chains, and rock/hold material analysis.
+- **Release documentation:** `README.md`, `SECURITY.md`, and `CHANGELOG.md`.
