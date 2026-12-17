@@ -432,6 +432,39 @@ function appendConfirmCard(data) {
   grid.className = "confirm-grid";
 
   const preview = data.preview || {};
+  const previewRuns =
+    typeof preview.runs === "number"
+      ? preview.runs
+      : typeof preview.plan?.runs === "number"
+        ? preview.plan.runs
+        : typeof data.args?.runs === "number"
+          ? data.args.runs
+          : typeof data.args?.quantity === "number"
+            ? data.args.quantity
+            : null;
+  const previewTime =
+    typeof preview.total_time_seconds === "number"
+      ? preview.total_time_seconds
+      : typeof preview.plan?.total_time_seconds === "number"
+        ? preview.plan.total_time_seconds
+        : null;
+  if (data.tool === "craft" && (previewRuns !== null || previewTime !== null)) {
+    const scaleDiv = document.createElement("div");
+    const execPlans = Array.isArray(preview.execution_plan) ? preview.execution_plan : [];
+    const seqPlan = execPlans.find((p) => p.mode === "sequential");
+    const modeNote = seqPlan
+      ? `sequential (${seqPlan.estimated_jobs} job(s), facility cap ${seqPlan.max_runs_per_job}/job)`
+      : previewRuns !== null && previewRuns > 1
+        ? "multi-run single job if supported, else sequential with safety polling"
+        : "single run";
+    const parts = [];
+    if (previewRuns !== null) parts.push(`Runs: ${previewRuns} run(s)`);
+    if (previewTime !== null) parts.push(`Total time: ~${previewTime}s`);
+    parts.push(`Mode: ${modeNote}`);
+    scaleDiv.textContent = parts.join(" · ");
+    grid.appendChild(scaleDiv);
+  }
+
   const steps = Array.isArray(preview.what_would_happen)
     ? preview.what_would_happen
     : [];
@@ -455,11 +488,26 @@ function appendConfirmCard(data) {
   if (inputs.length > 0) {
     const inpDiv = document.createElement("div");
     inpDiv.textContent =
-      "Non-fuel inputs: " +
+      "Non-fuel inputs (scaled): " +
       inputs
         .map((i) => `${i.required} ${i.unit} ${i.name} (cargo: ${i.from_cargo})`)
         .join("; ");
     grid.appendChild(inpDiv);
+  }
+
+  const outputsExpected = Array.isArray(preview.outputs_expected)
+    ? preview.outputs_expected
+    : Array.isArray(preview.plan?.steps)
+      ? preview.plan.steps.flatMap((st) => (Array.isArray(st.outputs) ? st.outputs : []))
+      : [];
+  if (outputsExpected.length > 0) {
+    const outDiv = document.createElement("div");
+    outDiv.textContent =
+      "Expected outputs (scaled): " +
+      outputsExpected
+        .map((o) => `${o.quantity} ${o.unit} ${o.name} [${o.yield_source || "estimate"}]`)
+        .join("; ");
+    grid.appendChild(outDiv);
   }
 
   if (preview.fuel_impact) {
@@ -683,6 +731,13 @@ events.addEventListener("state", (e) => renderState(JSON.parse(e.data)));
 events.addEventListener("telemetry", (e) => renderTelemetry(JSON.parse(e.data)));
 events.addEventListener("chat_message", (e) => appendChatMessage(JSON.parse(e.data)));
 events.addEventListener("tool_call", (e) => appendToolCall(JSON.parse(e.data)));
+events.addEventListener("tool_progress", (e) => {
+  const prog = JSON.parse(e.data);
+  const refs = toolCardMap.get(prog.progressToken);
+  if (refs && prog.message) {
+    refs.summaryEl.textContent = prog.message;
+  }
+});
 events.addEventListener("tool_result", (e) => updateToolResult(JSON.parse(e.data)));
 events.addEventListener("confirm_required", (e) => appendConfirmCard(JSON.parse(e.data)));
 events.addEventListener("confirm_resolved", (e) => resolveConfirmCard(JSON.parse(e.data)));

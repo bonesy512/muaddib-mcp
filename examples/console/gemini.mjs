@@ -14,11 +14,11 @@ export function buildNavigatorSystemPrompt({ actionsEnabled }) {
         "- Action tools (`craft`, `raise_shield`, `mine`) are enabled ONLY in dry-run preview mode for you.",
         "- You MUST ALWAYS call action tools with `confirm: false` to produce a dry-run preview card for the pilot.",
         "- NEVER pass `confirm: true` — the server enforces this in code and ONLY the human pilot's Confirm button in the UI executes an action.",
-        "- For multi-step requests (e.g. 'Process Bloom, when complete craft XYZ'):",
-        "  1. First inspect schemas/cargo (`plan_craft`, `get_schemas`, `get_inventory`) to map the exact sequence.",
-        "  2. Call ONLY Step 1's action dry-run (`confirm: false`), present the preview clearly, and STOP to let the pilot click Confirm or Cancel.",
-        "  3. Once the pilot confirms and Step 1 completes (you will receive the completion report), verify the new state and then call ONLY Step 2's dry-run (`confirm: false`) for human confirmation.",
-        "  4. Never skip previews or claim an action ran before the pilot confirms it.",
+        "- For multi-step requests (e.g. 'Process 23 Bloom, when complete craft 4 Optic'):",
+        "  1. First inspect schemas/cargo (`plan_craft`, `get_schemas`, `get_inventory`) to map the exact sequence with each step's exact requested quantity/runs.",
+        "  2. Call ONLY Step 1's action dry-run (`confirm: false`) with its EXACT requested `quantity` and `runs` (e.g. `quantity: 23, runs: 23`), present the scaled preview clearly, and STOP to let the pilot click Confirm or Cancel.",
+        "  3. Once the pilot confirms and Step 1 completes (you will receive the completion report), verify the new state and then call ONLY Step 2's dry-run (`confirm: false`) preserving Step 2's EXACT requested `quantity` and `runs` (e.g. `quantity: 4, runs: 4`) for human confirmation.",
+        "  4. Never skip previews, never drop quantities to 1, and never claim an action ran before the pilot confirms it.",
       ].join("\n")
     : [
         "READ-ONLY MODE (MUADDIB_ACTIONS is OFF):",
@@ -35,6 +35,10 @@ export function buildNavigatorSystemPrompt({ actionsEnabled }) {
     "- Put critical safety alerts first (hostile locks/attacks, overheat, low fuel, low hull, cargo overflow).",
     "- Preserve `[estimate]` labels for fuel runway, shield endurance, and non-previewed yields, and state missing telemetry honestly.",
     "- Cargo stacks marked `is_fuel: true` are NEVER crafting ingredients and NEVER jettison candidates.",
+    "- QUANTITY & RUNS PRESERVATION (MANDATORY):",
+    "  * Always preserve explicit quantities and run counts stated by the pilot (e.g., 'process 23 Bloom' -> pass `quantity: 23, runs: 23` to `plan_craft` and `craft`; 'craft 5 Optic' -> pass `quantity: 5`). NEVER default to `1` when the pilot stated an amount.",
+    "  * When the pilot says 'all' (e.g., 'process all Bloom', 'craft all remaining Optic'), NEVER default to `1`. First inspect non-fuel cargo via `get_inventory` / `get_schemas` (excluding `is_fuel: true` stacks) to compute the exact maximum run count covered by non-fuel cargo, state that computed count explicitly, and pass that exact integer as `quantity` and `runs`.",
+    "  * In sequential multi-step requests, preserve EVERY step's explicit quantity or computed 'all' count from planning through each step's dry-run preview.",
     "- Keep responses concise, grounded in returned tool data, and structured for a pilot flying in space.",
     "",
     actionBlock,
@@ -168,7 +172,7 @@ export function summarizeToolResult(name, parsed, isError) {
       return `${Array.isArray(parsed.craftable) ? parsed.craftable.length : 0} craftable, ${Array.isArray(parsed.near_miss) ? parsed.near_miss.length : 0} near-miss`;
     case "plan_craft":
       return parsed.found
-        ? `${parsed.steps?.length ?? 0} step(s), ${parsed.shopping_list?.length ?? 0} to gather, ~${parsed.total_time_seconds ?? 0}s`
+        ? `${parsed.runs ?? parsed.steps?.reduce((s, st) => s + (st.runs ?? 0), 0) ?? 1} run(s) across ${parsed.steps?.length ?? 0} step(s), ${parsed.shopping_list?.length ?? 0} to gather, ~${parsed.total_time_seconds ?? 0}s`
         : `No recipe matched "${parsed.target ?? ""}"`;
     case "safe_to_log_off":
       return `Verdict: ${String(parsed.verdict ?? "unknown").toUpperCase()} (${parsed.offline_hours ?? 8}h)`;
@@ -178,10 +182,20 @@ export function summarizeToolResult(name, parsed, isError) {
       return parsed.headline || "Daily briefing ready";
     case "craft":
       if (parsed.mode === "dry_run") {
-        return `DRY-RUN: ${parsed.plan?.target ?? "craft"} (${parsed.can_execute_now ? "ready for confirm" : "blocked"})`;
+        const runs = parsed.runs ?? parsed.plan?.runs ?? parsed.quantity ?? 1;
+        const secs = parsed.total_time_seconds ?? parsed.plan?.total_time_seconds;
+        const timePart = typeof secs === "number" ? `, ~${secs}s` : "";
+        return `DRY-RUN: ${parsed.plan?.target ?? parsed.target ?? "craft"} × ${runs} run(s)${timePart} (${parsed.can_execute_now ? "ready for confirm" : "blocked"})`;
       }
       if (parsed.mode === "executed" && !parsed.aborted) {
-        return `EXECUTED: ${parsed.completed_steps?.length ?? 0} step(s) completed, 0 fuel consumed`;
+        const runsDone = parsed.runs_completed ?? parsed.runs ?? parsed.quantity ?? 1;
+        const totalJobs = Array.isArray(parsed.completed_steps)
+          ? parsed.completed_steps.reduce((acc, s) => acc + (s.jobs_executed ?? 1), 0)
+          : 1;
+        const mode = parsed.completed_steps?.some((s) => s.execution_mode === "sequential")
+          ? "sequential"
+          : "multi-run";
+        return `EXECUTED: ${runsDone} run(s) across ${totalJobs} ${mode} job(s), 0 fuel consumed`;
       }
       if (parsed.aborted || parsed.executed === false) {
         const reason =
@@ -374,7 +388,7 @@ export class ConsoleSession {
     this.emit("tool_call", { id: callId, name, args: finalArgs });
     let res;
     try {
-      res = await this.mcp.callTool(name, finalArgs);
+      res = await this.mcp.callTool(name, finalArgs, { progressToken: callId });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const errPayload = {
@@ -628,7 +642,7 @@ export class ConsoleSession {
           {
             text:
               `${completionReport}\n\n` +
-              "Report the completion outcome concisely to the pilot. If the pilot's original multi-step request has a remaining next step, run ONLY that next step's dry-run preview (confirm: false) now and await human confirmation.",
+              "Report the completion outcome concisely to the pilot. If the pilot's original multi-step request has a remaining next step, run ONLY that next step's dry-run preview (confirm: false) now while preserving the pilot's exact requested quantity/runs (never defaulting an explicit amount or 'all' to 1), and await human confirmation.",
           },
         ],
       });
@@ -708,14 +722,22 @@ export class ConsoleSession {
       args = { max_missing: 2 };
     } else if (/^\/?(inventory|cargo)\b/.test(lower)) {
       tool = "get_inventory";
-    } else if (/^\/?plan\s+(.+)/i.test(text)) {
-      const target = text.replace(/^\/?plan\s+/i, "").trim();
+    } else if (/^\/?plan(?:\s+craft)?\s+(.+)/i.test(text)) {
+      const rest = text.replace(/^\/?plan(?:\s+craft)?\s+/i, "").trim();
+      const qtyMatch = /^(\d+)\s+(.+)$/.exec(rest);
+      const qty = qtyMatch ? Math.max(1, Number.parseInt(qtyMatch[1], 10)) : 1;
+      const target = qtyMatch ? qtyMatch[2].trim() : rest;
       tool = "plan_craft";
-      args = { target, quantity: 1 };
-    } else if (/^\/?(?:preview\s+)?craft\s+(.+)/i.test(text)) {
-      const target = text.replace(/^\/?(?:preview\s+)?craft\s+/i, "").trim();
+      args = qtyMatch ? { target, quantity: qty, runs: qty } : { target, quantity: 1 };
+    } else if (/^\/?(?:preview\s+)?(?:craft|process|refine)\s+(.+)/i.test(text)) {
+      const rest = text.replace(/^\/?(?:preview\s+)?(?:craft|process|refine)\s+/i, "").trim();
+      const qtyMatch = /^(\d+)\s+(.+)$/.exec(rest);
+      const qty = qtyMatch ? Math.max(1, Number.parseInt(qtyMatch[1], 10)) : 1;
+      const target = qtyMatch ? qtyMatch[2].trim() : rest;
       tool = "craft";
-      args = { target, quantity: 1, confirm: false };
+      args = qtyMatch
+        ? { target, quantity: qty, runs: qty, confirm: false }
+        : { target, quantity: 1, confirm: false };
     } else if (/^\/?(?:preview\s+)?raise[_ ]shield\b/i.test(lower)) {
       tool = "raise_shield";
       args = { confirm: false };

@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import {
   ConsoleSession,
   buildGeminiToolDeclarations,
+  buildNavigatorSystemPrompt,
   enforceModelToolPolicy,
 } from "./gemini.mjs";
 import { ACTION_TOOL_NAMES } from "./mcp-client.mjs";
@@ -755,5 +756,231 @@ describe("Muad'Dib Console — bridge, safety gating, and sequential confirm flo
     assert.equal(events[resolvedIdx].data.status, "failed");
     assert.equal(events[resolvedIdx + 1].event, "chat_message");
     assert.match(events[resolvedIdx + 1].data.text, /Action craft failed/);
+  });
+
+  it("preserves explicit craft quantities (23 Bloom -> 4 Optic) across system prompt, dry-run card, offline command, and sequential confirm flow", async () => {
+    // 1. System prompt explicitly enforces preserving stated quantities and computing 'all' (never defaulting to 1).
+    const sysPrompt = buildNavigatorSystemPrompt({ actionsEnabled: true });
+    assert.match(sysPrompt, /QUANTITY & RUNS PRESERVATION/i);
+    assert.match(sysPrompt, /NEVER default to `1` when the pilot stated an amount/i);
+    assert.match(sysPrompt, /says 'all'.*NEVER default to `1`/i);
+
+    // 2. Confirm card UI renders scaled runs, inputs, expected outputs, total time, and handles tool_progress.
+    const appJs = fs.readFileSync(path.join(__dirname, "public", "app.js"), "utf8");
+    assert.match(appJs, /Runs: \$\{previewRuns\} run\(s\)/);
+    assert.match(appJs, /Total time: ~\$\{previewTime\}s/);
+    assert.match(appJs, /Expected outputs \(scaled\):/);
+    assert.match(appJs, /events\.addEventListener\("tool_progress"/);
+
+    // 3. Offline demo command parser preserves explicit quantity ("process 23 Bloom").
+    const offlineCalls = [];
+    const offlineSession = new ConsoleSession({
+      mcp: {
+        actionsEnabled: true,
+        getTools: () => [],
+        async callTool(name, args) {
+          offlineCalls.push({ name, args });
+          return {
+            isError: false,
+            parsed: {
+              tool: "craft",
+              mode: "dry_run",
+              executed: false,
+              can_execute_now: true,
+              runs: args.runs ?? args.quantity,
+              total_time_seconds: 345,
+              plan: { target: args.target, runs: args.runs ?? args.quantity, total_time_seconds: 345 },
+            },
+            rawText: "{}",
+          };
+        },
+      },
+      apiKey: "",
+    });
+    await offlineSession.handleUserMessage("process 23 Bloom");
+    assert.deepEqual(offlineCalls, [
+      {
+        name: "craft",
+        args: { target: "Bloom", quantity: 23, runs: 23, confirm: false },
+      },
+    ]);
+
+    // 4. Sequential Gemini multi-step flow ("Process 23 Bloom, when complete craft 4 Optic")
+    //    preserves 23 for Step 1 preview & confirm, and preserves 4 for Step 2 preview & confirm.
+    const mcpCalls = [];
+    const emitted = [];
+    const mockMcp = {
+      actionsEnabled: true,
+      getTools() {
+        return [
+          {
+            name: "plan_craft",
+            description: "Plan craft",
+            inputSchema: {
+              type: "object",
+              properties: {
+                target: { type: "string" },
+                quantity: { type: "integer" },
+                runs: { type: "integer" },
+              },
+              required: ["target"],
+            },
+          },
+          {
+            name: "craft",
+            description: "Craft item",
+            inputSchema: {
+              type: "object",
+              properties: {
+                target: { type: "string" },
+                quantity: { type: "integer" },
+                runs: { type: "integer" },
+                confirm: { type: "boolean" },
+              },
+              required: ["target"],
+            },
+          },
+        ];
+      },
+      async callTool(name, args) {
+        mcpCalls.push({ name, args: { ...args } });
+        const count = args.runs ?? args.quantity ?? 1;
+        if (name === "plan_craft") {
+          return {
+            isError: false,
+            parsed: {
+              found: true,
+              target: args.target,
+              quantity: count,
+              runs: count,
+              total_time_seconds: count * 15,
+              steps: [{ recipe: `Process ${args.target}`, runs: count }],
+              shopping_list: [],
+            },
+            rawText: "{}",
+          };
+        }
+        if (name === "craft" && args.confirm !== true) {
+          return {
+            isError: false,
+            parsed: {
+              tool: "craft",
+              mode: "dry_run",
+              executed: false,
+              confirm_required: true,
+              can_execute_now: true,
+              target: args.target,
+              quantity: count,
+              runs: count,
+              total_runs: count,
+              total_time_seconds: count * 15,
+              what_would_happen: [`Step 1: start_job "${args.target}" (${count} run(s), ~${count * 15}s)`],
+              inputs_consumed: [{ name: args.target, required: count * 2, from_cargo: count * 2, unit: "kg", is_fuel: false }],
+              outputs_expected: [{ name: `${args.target} Output`, quantity: count * 5, unit: "kg", yield_source: "preview" }],
+              fuel_impact: { fuel_stacks_consumed: 0, estimated_fuel_minutes_remaining: 300 },
+              safety_check: { safe: true, stops: [], snapshot: { hull_percent: 100, internal_k: 300, locked_by_count: 0 } },
+              plan: { target: args.target, runs: count, total_time_seconds: count * 15 },
+            },
+            rawText: "{}",
+          };
+        }
+        return {
+          isError: false,
+          parsed: {
+            tool: "craft",
+            mode: "executed",
+            executed: true,
+            aborted: false,
+            target: args.target,
+            quantity: count,
+            runs: count,
+            runs_completed: count,
+            completed_steps: [{ step: 1, recipe: args.target, runs: count, jobs_executed: 1, execution_mode: "multi_run", collected: true }],
+            fuel_stacks_consumed: 0,
+          },
+          rawText: "{}",
+        };
+      },
+    };
+
+    let turn = 0;
+    const mockFetch = async () => {
+      turn++;
+      if (turn === 1) {
+        return makeGeminiResponse([
+          { functionCall: { name: "plan_craft", args: { target: "Bloom", quantity: 23, runs: 23 } } },
+        ]);
+      }
+      if (turn === 2) {
+        return makeGeminiResponse([
+          { functionCall: { name: "craft", args: { target: "Bloom", quantity: 23, runs: 23, confirm: true } } },
+        ]);
+      }
+      if (turn === 3) {
+        return makeGeminiResponse([{ text: "Step 1 dry-run ready: Process 23 Bloom (~345s). Click Confirm." }]);
+      }
+      if (turn === 4) {
+        return makeGeminiResponse([
+          { functionCall: { name: "craft", args: { target: "Optic", quantity: 4, runs: 4, confirm: false } } },
+        ]);
+      }
+      if (turn === 5) {
+        return makeGeminiResponse([{ text: "23 Bloom complete. Step 2 dry-run ready: Craft 4 Optic. Click Confirm." }]);
+      }
+      return makeGeminiResponse([{ text: "Completed 23 Bloom and 4 Optic (0 fuel consumed)." }]);
+    };
+
+    const session = new ConsoleSession({
+      mcp: mockMcp,
+      apiKey: "mock-key",
+      fetchImpl: mockFetch,
+      emit: (event, data) => emitted.push({ event, data }),
+    });
+
+    const r1 = await session.handleUserMessage("Process 23 Bloom, when complete craft 4 Optic");
+    assert.equal(r1.awaitingConfirmation, true);
+
+    const step1Confirm = emitted.find((e) => e.event === "confirm_required");
+    assert.ok(step1Confirm);
+    assert.equal(step1Confirm.data.args.quantity, 23);
+    assert.equal(step1Confirm.data.args.runs, 23);
+    assert.equal(step1Confirm.data.preview.runs, 23);
+    assert.equal(step1Confirm.data.preview.total_time_seconds, 345);
+    assert.equal(step1Confirm.data.preview.inputs_consumed[0].required, 46);
+    assert.equal(step1Confirm.data.preview.outputs_expected[0].quantity, 115);
+
+    const c1 = await session.confirmPendingAction(step1Confirm.data.confirmation_id);
+    assert.equal(c1.status, "executed");
+    assert.equal(c1.result.runs_completed, 23);
+    assert.equal(c1.followUp?.awaitingConfirmation, true);
+
+    const confirmCards = emitted.filter((e) => e.event === "confirm_required");
+    assert.equal(confirmCards.length, 2);
+    const step2Confirm = confirmCards[1];
+    assert.equal(step2Confirm.data.args.target, "Optic");
+    assert.equal(step2Confirm.data.args.quantity, 4);
+    assert.equal(step2Confirm.data.args.runs, 4);
+    assert.equal(step2Confirm.data.preview.runs, 4);
+
+    const c2 = await session.confirmPendingAction(step2Confirm.data.confirmation_id);
+    assert.equal(c2.status, "executed");
+    assert.equal(c2.result.runs_completed, 4);
+
+    assert.deepEqual(
+      mcpCalls.map((c) => ({
+        name: c.name,
+        target: c.args.target,
+        quantity: c.args.quantity,
+        runs: c.args.runs,
+        confirm: c.args.confirm,
+      })),
+      [
+        { name: "plan_craft", target: "Bloom", quantity: 23, runs: 23, confirm: undefined },
+        { name: "craft", target: "Bloom", quantity: 23, runs: 23, confirm: false },
+        { name: "craft", target: "Bloom", quantity: 23, runs: 23, confirm: true },
+        { name: "craft", target: "Optic", quantity: 4, runs: 4, confirm: false },
+        { name: "craft", target: "Optic", quantity: 4, runs: 4, confirm: true },
+      ],
+    );
   });
 });

@@ -69,6 +69,7 @@ export class MuaddibMcpClient {
     this.lastError = null;
     this.stderrTail = [];
     this.onStatusChange = options.onStatusChange ?? null;
+    this.onProgress = options.onProgress ?? null;
   }
 
   get actionsEnabled() {
@@ -160,6 +161,10 @@ export class MuaddibMcpClient {
     } catch {
       return;
     }
+    if (msg.method === "notifications/progress" && msg.params && typeof this.onProgress === "function") {
+      this.onProgress(msg.params);
+      return;
+    }
     if (typeof msg.id === "number" && this.pending.has(msg.id)) {
       const entry = this.pending.get(msg.id);
       this.pending.delete(msg.id);
@@ -208,7 +213,7 @@ export class MuaddibMcpClient {
     return this.tools.map((t) => ({ ...t }));
   }
 
-  async callTool(name, args = {}) {
+  async callTool(name, args = {}, options = {}) {
     if (!this.actionsEnabled && ACTION_TOOL_NAMES.has(name)) {
       return {
         isError: true,
@@ -229,10 +234,14 @@ export class MuaddibMcpClient {
       };
     }
 
-    const result = await this.sendRequest("tools/call", {
+    const reqParams = {
       name,
       arguments: args,
-    });
+      ...(options?.progressToken !== undefined
+        ? { _meta: { progressToken: options.progressToken } }
+        : {}),
+    };
+    const result = await this.sendRequest("tools/call", reqParams);
     const textPart = Array.isArray(result?.content)
       ? result.content.find((c) => c?.type === "text" && typeof c.text === "string")
       : null;

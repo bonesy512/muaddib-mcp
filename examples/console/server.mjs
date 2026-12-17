@@ -187,6 +187,9 @@ export async function createConsoleServer(options = {}) {
           broadcast("state", getStateSnapshot());
         }
       },
+      onProgress: (params) => {
+        broadcast("tool_progress", params);
+      },
     });
 
   function getStateSnapshot() {
