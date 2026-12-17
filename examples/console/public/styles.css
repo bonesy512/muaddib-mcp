@@ -463,6 +463,12 @@ h1 {
   background: var(--surface-3);
 }
 
+.confirm-card.resolved-unknown {
+  border-color: var(--amber);
+  border-left-color: var(--amber);
+  background: linear-gradient(180deg, rgba(217, 155, 67, 0.14) 0%, var(--surface) 100%);
+}
+
 .confirm-card.resolved-failed,
 .confirm-card.resolved-refused {
   border-color: rgba(224, 82, 82, 0.55);
@@ -540,6 +546,10 @@ h1 {
 
 .confirm-card.resolved-cancelled .confirm-outcome {
   color: var(--muted);
+}
+
+.confirm-card.resolved-unknown .confirm-outcome {
+  color: var(--amber);
 }
 
 .confirm-card.resolved-failed .confirm-outcome,

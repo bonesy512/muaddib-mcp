@@ -112,6 +112,20 @@ export function registerActionTools(
               }).catch(() => {});
             }
           },
+          onKeepalive: (ev) => {
+            options.onKeepalive?.(ev);
+            if (progressToken !== undefined && typeof sendNotification === "function") {
+              void sendNotification({
+                method: "notifications/progress",
+                params: {
+                  progressToken,
+                  progress: ev.runs_done,
+                  total: ev.runs_total,
+                  message: ev.message,
+                },
+              }).catch(() => {});
+            }
+          },
         };
         return ok(
           await runCraftAction(

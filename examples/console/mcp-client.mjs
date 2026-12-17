@@ -48,6 +48,15 @@ function buildSubprocessEnv(env = process.env) {
   return out;
 }
 
+export const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
+export const DEFAULT_ACTION_TIMEOUT_MS = 300_000;
+export const DEFAULT_MAX_ACTION_TIMEOUT_MS = 1_800_000;
+
+function parsePositiveMs(raw, fallback) {
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+}
+
 /**
  * Lightweight zero-dependency MCP JSON-RPC 2.0 client over stdio.
  * Spawns Muad'Dib (`dist/index.js`) as a local subprocess, never exposes
@@ -58,12 +67,24 @@ export class MuaddibMcpClient {
     this.distPath = options.distPath ?? DEFAULT_MUADDIB_DIST;
     this.mock = Boolean(options.mock);
     this.env = options.env ?? process.env;
-    this.requestTimeoutMs = options.requestTimeoutMs ?? 60_000;
+    this.requestTimeoutMs = parsePositiveMs(
+      options.requestTimeoutMs ?? this.env.CONSOLE_REQUEST_TIMEOUT_MS,
+      DEFAULT_REQUEST_TIMEOUT_MS,
+    );
+    this.actionTimeoutMs = parsePositiveMs(
+      options.actionTimeoutMs ?? this.env.CONSOLE_ACTION_TIMEOUT_MS,
+      DEFAULT_ACTION_TIMEOUT_MS,
+    );
+    this.maxActionTimeoutMs = parsePositiveMs(
+      options.maxActionTimeoutMs ?? this.env.CONSOLE_MAX_ACTION_TIMEOUT_MS,
+      Math.max(DEFAULT_MAX_ACTION_TIMEOUT_MS, this.actionTimeoutMs * 4),
+    );
 
     this.proc = null;
     this.rl = null;
     this.nextId = 1;
     this.pending = new Map();
+    this.pendingByProgressToken = new Map();
     this.tools = [];
     this.status = "disconnected";
     this.lastError = null;
@@ -161,14 +182,22 @@ export class MuaddibMcpClient {
     } catch {
       return;
     }
-    if (msg.method === "notifications/progress" && msg.params && typeof this.onProgress === "function") {
-      this.onProgress(msg.params);
+    if (msg.method === "notifications/progress" && msg.params) {
+      const token = msg.params.progressToken;
+      if (token !== undefined) {
+        const reqId = this.pendingByProgressToken.get(String(token));
+        if (reqId !== undefined) {
+          this.refreshPendingTimeout(reqId);
+        }
+      }
+      if (typeof this.onProgress === "function") {
+        this.onProgress(msg.params);
+      }
       return;
     }
     if (typeof msg.id === "number" && this.pending.has(msg.id)) {
       const entry = this.pending.get(msg.id);
-      this.pending.delete(msg.id);
-      clearTimeout(entry.timer);
+      this.cleanupPending(msg.id, entry);
       if (msg.error) {
         entry.reject(
           new Error(msg.error.message || JSON.stringify(msg.error)),
@@ -179,11 +208,37 @@ export class MuaddibMcpClient {
     }
   }
 
+  cleanupPending(id, entry) {
+    this.pending.delete(id);
+    if (entry?.progressToken !== undefined) {
+      this.pendingByProgressToken.delete(String(entry.progressToken));
+    }
+    if (entry?.timer) clearTimeout(entry.timer);
+    if (entry?.maxTimer) clearTimeout(entry.maxTimer);
+  }
+
+  refreshPendingTimeout(id) {
+    const entry = this.pending.get(id);
+    if (!entry) return;
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.keepaliveCount = (entry.keepaliveCount || 0) + 1;
+    entry.timer = setTimeout(() => {
+      this.cleanupPending(id, entry);
+      const err = new Error(
+        `MCP request "${entry.method}" timed out after ${entry.timeoutMs}ms of inactivity (after ${entry.keepaliveCount} progress keepalive(s)).`,
+      );
+      err.code = "mcp_timeout";
+      err.isTimeout = true;
+      err.timeoutMs = entry.timeoutMs;
+      err.outcomeUnknown = true;
+      entry.reject(err);
+    }, entry.timeoutMs);
+  }
+
   rejectAllPending(err) {
     for (const [id, entry] of this.pending.entries()) {
-      clearTimeout(entry.timer);
+      this.cleanupPending(id, entry);
       entry.reject(err);
-      this.pending.delete(id);
     }
   }
 
@@ -193,18 +248,60 @@ export class MuaddibMcpClient {
     this.proc.stdin.write(`${payload}\n`);
   }
 
-  sendRequest(method, params) {
+  sendRequest(method, params, options = {}) {
     if (!this.proc || !this.proc.stdin.writable) {
       return Promise.reject(new Error("Muad'Dib MCP subprocess is not connected."));
     }
     const id = this.nextId++;
+    const timeoutMs = parsePositiveMs(options.timeoutMs, this.requestTimeoutMs);
+    const progressToken = options.progressToken;
+    const maxTotalTimeoutMs =
+      progressToken !== undefined && options.maxTotalTimeoutMs !== undefined
+        ? parsePositiveMs(options.maxTotalTimeoutMs, Math.max(timeoutMs * 4, this.maxActionTimeoutMs))
+        : null;
     const payload = JSON.stringify({ jsonrpc: "2.0", id, method, params });
+
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`MCP request "${method}" timed out after ${this.requestTimeoutMs}ms.`));
-      }, this.requestTimeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
+      const entry = {
+        method,
+        resolve,
+        reject,
+        timeoutMs,
+        progressToken,
+        keepaliveCount: 0,
+        timer: null,
+        maxTimer: null,
+      };
+      entry.timer = setTimeout(() => {
+        this.cleanupPending(id, entry);
+        const err = new Error(
+          `MCP request "${method}" timed out after ${timeoutMs}ms.`,
+        );
+        err.code = "mcp_timeout";
+        err.isTimeout = true;
+        err.timeoutMs = timeoutMs;
+        err.outcomeUnknown = true;
+        reject(err);
+      }, timeoutMs);
+
+      if (maxTotalTimeoutMs !== null && maxTotalTimeoutMs > timeoutMs) {
+        entry.maxTimer = setTimeout(() => {
+          this.cleanupPending(id, entry);
+          const err = new Error(
+            `MCP request "${method}" exceeded hard ceiling of ${maxTotalTimeoutMs}ms.`,
+          );
+          err.code = "mcp_timeout";
+          err.isTimeout = true;
+          err.timeoutMs = maxTotalTimeoutMs;
+          err.outcomeUnknown = true;
+          reject(err);
+        }, maxTotalTimeoutMs);
+      }
+
+      this.pending.set(id, entry);
+      if (progressToken !== undefined) {
+        this.pendingByProgressToken.set(String(progressToken), id);
+      }
       this.proc.stdin.write(`${payload}\n`);
     });
   }
@@ -234,6 +331,8 @@ export class MuaddibMcpClient {
       };
     }
 
+    const isConfirmedAction =
+      ACTION_TOOL_NAMES.has(name) && args?.confirm === true;
     const reqParams = {
       name,
       arguments: args,
@@ -241,7 +340,15 @@ export class MuaddibMcpClient {
         ? { _meta: { progressToken: options.progressToken } }
         : {}),
     };
-    const result = await this.sendRequest("tools/call", reqParams);
+    const result = await this.sendRequest("tools/call", reqParams, {
+      timeoutMs:
+        options?.timeoutMs ??
+        (isConfirmedAction ? this.actionTimeoutMs : this.requestTimeoutMs),
+      maxTotalTimeoutMs: isConfirmedAction
+        ? (options?.maxTotalTimeoutMs ?? this.maxActionTimeoutMs)
+        : undefined,
+      progressToken: options?.progressToken,
+    });
     const textPart = Array.isArray(result?.content)
       ? result.content.find((c) => c?.type === "text" && typeof c.text === "string")
       : null;

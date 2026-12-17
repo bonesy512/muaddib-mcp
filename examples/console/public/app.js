@@ -382,18 +382,35 @@ function updateToolResult(res) {
     appendToolCall({ id: res.id, name: res.name, args: res.args });
     refs = toolCardMap.get(res.id);
   }
+  const isUnknown =
+    Boolean(res.outcomeUnknown) ||
+    res.result?.outcome_unknown === true ||
+    res.result?.error?.code === "mcp_timeout";
   const isDryRun =
     !res.isError &&
+    !isUnknown &&
     (res.result?.mode === "dry_run" || res.result?.mode === "preview_only");
 
-  refs.card.classList.toggle("error", Boolean(res.isError));
-  refs.card.classList.toggle("dry-run", isDryRun);
-  refs.statusEl.className = `tool-status ${res.isError ? "error" : isDryRun ? "dry-run" : "ok"}`;
-  refs.statusEl.textContent = res.isError ? "ERROR" : isDryRun ? "DRY-RUN" : "OK";
+  refs.card.classList.toggle("error", Boolean(res.isError) && !isUnknown);
+  refs.card.classList.toggle("dry-run", isDryRun || isUnknown);
+  refs.statusEl.className = `tool-status ${isUnknown ? "dry-run" : res.isError ? "error" : isDryRun ? "dry-run" : "ok"}`;
+  refs.statusEl.textContent = isUnknown
+    ? "UNKNOWN"
+    : res.isError
+      ? "ERROR"
+      : isDryRun
+        ? "DRY-RUN"
+        : "OK";
   refs.summaryEl.textContent = res.summary || "Done";
   const exportRec = exportToolById.get(res.id);
   if (exportRec) {
-    exportRec.status = res.isError ? "ERROR" : isDryRun ? "DRY-RUN" : "OK";
+    exportRec.status = isUnknown
+      ? "UNKNOWN"
+      : res.isError
+        ? "ERROR"
+        : isDryRun
+          ? "DRY-RUN"
+          : "OK";
     exportRec.summary = res.summary || "Done";
   }
   refs.pre.textContent = JSON.stringify(
@@ -621,13 +638,16 @@ function resolveConfirmCard(data) {
   refs.btnConfirm.disabled = true;
   refs.btnCancel.disabled = true;
   const statusNorm = String(data.status || "cancelled").toLowerCase();
-  refs.badge.textContent = statusNorm.toUpperCase();
+  refs.badge.textContent =
+    statusNorm === "unknown" ? "OUTCOME UNKNOWN" : statusNorm.toUpperCase();
   refs.btnConfirm.textContent =
     statusNorm === "executed"
       ? "Executed"
       : statusNorm === "cancelled"
         ? "Cancelled"
-        : "Failed";
+        : statusNorm === "unknown"
+          ? "Unknown"
+          : "Failed";
   refs.card.classList.add(`resolved-${statusNorm}`);
   refs.outcomeEl.textContent =
     data.summary || data.message || `Status: ${statusNorm}`;

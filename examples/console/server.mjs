@@ -65,6 +65,7 @@ export function parseConsoleArgs(argv) {
   let port = Number(process.env.CONSOLE_PORT || 3847);
   let noWatch = false;
   let telemetryIntervalMs = Number(process.env.TELEMETRY_INTERVAL_MS || 15_000);
+  let actionTimeoutMs = Number(process.env.CONSOLE_ACTION_TIMEOUT_MS || 300_000);
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -73,6 +74,8 @@ export function parseConsoleArgs(argv) {
     else if (arg === "--port" && argv[i + 1]) port = Number(argv[++i]);
     else if (arg === "--poll-ms" && argv[i + 1]) {
       telemetryIntervalMs = Number(argv[++i]);
+    } else if (arg === "--action-timeout-ms" && argv[i + 1]) {
+      actionTimeoutMs = Number(argv[++i]);
     }
   }
 
@@ -84,6 +87,10 @@ export function parseConsoleArgs(argv) {
       Number.isFinite(telemetryIntervalMs) && telemetryIntervalMs >= 1000
         ? telemetryIntervalMs
         : 15_000,
+    actionTimeoutMs:
+      Number.isFinite(actionTimeoutMs) && actionTimeoutMs > 0
+        ? Math.floor(actionTimeoutMs)
+        : 300_000,
   };
 }
 
@@ -182,6 +189,9 @@ export async function createConsoleServer(options = {}) {
       distPath,
       mock,
       env,
+      requestTimeoutMs: options.requestTimeoutMs,
+      actionTimeoutMs: options.actionTimeoutMs,
+      maxActionTimeoutMs: options.maxActionTimeoutMs,
       onStatusChange: () => {
         if (session) {
           broadcast("state", getStateSnapshot());
@@ -231,6 +241,7 @@ export async function createConsoleServer(options = {}) {
   });
 
   let telemetryInFlight = null;
+  let activeConfirmCount = 0;
   const refreshTelemetry = async () => {
     if (mcp.status !== "connected") return null;
     if (telemetryInFlight) return telemetryInFlight;
@@ -279,6 +290,9 @@ export async function createConsoleServer(options = {}) {
 
   await refreshTelemetry();
   const telemetryTimer = setInterval(() => {
+    // Pause background telemetry polls while a confirmed action is actively running
+    // so ~20 read RPCs never starve craft job polling on the serialized downstream queue.
+    if (activeConfirmCount > 0) return;
     void refreshTelemetry();
   }, telemetryIntervalMs);
   telemetryTimer.unref?.();
@@ -342,8 +356,14 @@ export async function createConsoleServer(options = {}) {
           sendJson(res, 400, { error: "confirmation_id is required." });
           return;
         }
-        const result = await session.confirmPendingAction(confirmationId);
-        // Refresh live telemetry right after an executed action.
+        activeConfirmCount++;
+        let result;
+        try {
+          result = await session.confirmPendingAction(confirmationId);
+        } finally {
+          activeConfirmCount = Math.max(0, activeConfirmCount - 1);
+        }
+        // Refresh live telemetry right after an executed/verified action.
         void refreshTelemetry();
         sendJson(res, 200, result);
         return;
@@ -460,6 +480,7 @@ if (isMain) {
     mock: parsed.mock,
     enableWatch: !parsed.noWatch,
     telemetryIntervalMs: parsed.telemetryIntervalMs,
+    actionTimeoutMs: parsed.actionTimeoutMs,
   });
 
   const st = instance.getStateSnapshot();

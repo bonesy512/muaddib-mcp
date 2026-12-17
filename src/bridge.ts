@@ -1493,9 +1493,37 @@ export class GhostProtocolBridge implements Bridge {
       })
       .map(formatSchema);
 
+function summarizeFacilityJob(rawJob: unknown): Record<string, unknown> | null {
+  if (!rawJob || typeof rawJob !== "object" || Array.isArray(rawJob)) {
+    return null;
+  }
+  const j = rawJob as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  if (typeof j.job_id === "number" || typeof j.job_id === "string") out.job_id = j.job_id;
+  if (typeof j.recipe === "string") out.recipe = j.recipe;
+  if (typeof j.recipe_id === "number" || typeof j.recipe_id === "string") out.recipe_id = j.recipe_id;
+  if (typeof j.state === "string") out.state = j.state;
+  else if (typeof j.status === "string") out.state = j.status;
+  if (typeof j.runs === "number") out.runs = j.runs;
+  if (typeof j.runs_done === "number") out.runs_done = j.runs_done;
+  if (typeof j.runs_produced === "number") out.runs_produced = j.runs_produced;
+  if (typeof j.seconds_left === "number") out.seconds_left = j.seconds_left;
+  else if (typeof j.remaining_seconds === "number") out.seconds_left = j.remaining_seconds;
+  return out;
+}
+
+function summarizeIndustryFacilities(facilities: DownstreamFacility[]) {
+  return facilities.map((f) => ({
+    name: getFacilityName(f),
+    online: f.online !== false,
+    job: summarizeFacilityJob(f.job),
+  }));
+}
+
     return stripForbiddenFields({
       craftable,
       near_miss: nearMiss,
+      facilities: summarizeIndustryFacilities(facilities),
     });
   }
 
@@ -2326,7 +2354,14 @@ export class MockBridge implements Bridge {
         ],
       },
       targets: { targets: [] },
-      schemas: { craftable: [], near_miss: [] },
+      schemas: {
+        craftable: [],
+        near_miss: [],
+        facilities: [
+          { name: "Emergency Processor", online: true, job: null },
+          { name: "Emergency Printer", online: true, job: null },
+        ],
+      },
       objectives: {
         objectives: [
           {

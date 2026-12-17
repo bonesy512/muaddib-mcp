@@ -10324,4 +10324,132 @@ describe("Craft job sequencing & collect_output guard (live no-job_id shape + fa
       ],
     );
   });
+
+  it("streams keepalive progress heartbeats during slow craft polling and exposes facility job state on get_schemas", async () => {
+    const plan = await buildCraftPlan(liveBloomCatalog, "Bloom", 2);
+    let pollStage = 0;
+    const keepalives: Array<{ phase: string; state?: string | null; runs_done: number; message: string }> = [];
+
+    const readBridge: Bridge = {
+      async connect() {},
+      async capabilities() {
+        return [];
+      },
+      async request<T>(method: string): Promise<T> {
+        if (method === "plan_craft") return plan as T;
+        throw new BridgeError("capability_unavailable", method);
+      },
+      async callAllowlistedDownstream<T>(toolName: string): Promise<T> {
+        if (toolName === "get_vitals") {
+          return { hull_hp: 2000, hull_damage: 0, fuel: 1500, fuel_capacity: 2000, fuel_minutes_left: 400 } as T;
+        }
+        if (toolName === "get_temperature") {
+          return { internal: 300, external: 280, overheat_at: 500, state: "nominal" } as T;
+        }
+        if (toolName === "list_targets") {
+          return { attacking_me: [], targeted_by: [] } as T;
+        }
+        if (toolName === "list_cargo") {
+          return { items: liveBloomCatalog.cargo } as T;
+        }
+        if (toolName === "list_industry") {
+          pollStage++;
+          if (pollStage === 1) {
+            return { modules: [{ module_id: 1000000766095, name: "Emergency Processor", online: true, job: null }] } as T;
+          }
+          if (pollStage === 2) {
+            return {
+              modules: [{
+                module_id: 1000000766095,
+                name: "Emergency Processor",
+                online: true,
+                job: { recipe: "Bloom", state: "running", runs: 2, runs_done: 1, seconds_left: 8 },
+              }],
+            } as T;
+          }
+          return {
+            modules: [{
+              module_id: 1000000766095,
+              name: "Emergency Processor",
+              online: true,
+              job: { recipe: "Bloom", state: "ready", runs: 2, runs_done: 2, seconds_left: 0 },
+            }],
+          } as T;
+        }
+        throw new BridgeError("capability_unavailable", toolName);
+      },
+    };
+
+    const res = (await runCraftAction(
+      readBridge,
+      {
+        async connect() {},
+        async callActionTool<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {
+          if (name === "start_job") return { runs: args.runs ?? 2, seconds: 10 } as T;
+          if (name === "collect_output") return { collected: true } as T;
+          throw new BridgeError("capability_unavailable", name);
+        },
+      },
+      { target: "Bloom", runs: 2, confirm: true },
+      {
+        pollIntervalMs: 1,
+        maxPollsPerStep: 5,
+        sleep: async () => {},
+        onKeepalive: (ev) => keepalives.push(ev),
+      },
+    )) as { mode: string; executed: boolean };
+
+    assert.equal(res.mode, "executed");
+    assert.equal(res.executed, true);
+    assert.deepEqual(
+      keepalives.map((k) => k.phase),
+      ["starting", "polling", "collecting"],
+    );
+    assert.equal(keepalives[1].state, "running");
+    assert.equal(keepalives[1].runs_done, 1);
+
+    // Verify get_schemas exposes sanitized facilities[] with live job status from list_industry.
+    const harness = await createMockDownstreamHarness({
+      list_industry: {
+        handler: () => ({
+          payload: {
+            modules: [
+              {
+                module_id: 1000000766101,
+                name: "Emergency Printer",
+                online: true,
+                job: { job_id: "j-plate", recipe: "Structural Plate", state: "running", runs: 2, runs_done: 1, seconds_left: 5 },
+              },
+            ],
+          },
+        }),
+      },
+      list_recipes: {
+        inputSchema: {
+          module_id: z.union([z.number(), z.string()]).optional(),
+          only_runnable: z.boolean().optional(),
+        },
+        handler: () => ({ payload: { module_id: 1000000766101, recipes: [] } }),
+      },
+      list_cargo: {
+        handler: () => ({ payload: { items: [] } }),
+      },
+    });
+    try {
+      const schRes = await harness.client.callTool({
+        name: "get_schemas",
+        arguments: { max_missing: 0 },
+      });
+      assert.notEqual(schRes.isError, true);
+      const parsed = JSON.parse(getTextContent(schRes)) as {
+        facilities: Array<{ name: string; online: boolean; job: { state: string; runs: number } | null }>;
+      };
+      assert.equal(parsed.facilities.length, 1);
+      assert.equal(parsed.facilities[0].name, "Emergency Printer");
+      assert.equal(parsed.facilities[0].job?.state, "running");
+      assert.equal(parsed.facilities[0].job?.runs, 2);
+    } finally {
+      await harness.close();
+    }
+  });
 });

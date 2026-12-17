@@ -82,6 +82,20 @@ export interface CraftProgressReport {
   message: string;
 }
 
+export interface CraftKeepaliveEvent {
+  step: number;
+  total_steps: number;
+  facility: string;
+  recipe: string;
+  phase: "starting" | "polling" | "collecting";
+  job_index: number;
+  runs_done: number;
+  runs_total: number;
+  state?: string | null;
+  seconds_left?: number | null;
+  message: string;
+}
+
 export interface ActionExecutionOptions {
   /** Override fuel reserve stop threshold in minutes (default MUADDIB_FUEL_RESERVE_MIN or 30). */
   fuelReserveMinutes?: number;
@@ -101,6 +115,11 @@ export interface ActionExecutionOptions {
   sleep?: (ms: number) => Promise<void>;
   /** Optional progress callback fired after each completed job (multi-run or sequential). */
   onProgress?: (report: CraftProgressReport) => void;
+  /**
+   * Optional keepalive callback fired while starting, polling, and collecting a job
+   * so MCP clients can stream `notifications/progress` heartbeats and reset inactivity timers.
+   */
+  onKeepalive?: (event: CraftKeepaliveEvent) => void;
 }
 
 function round1(value: number): number {
@@ -1330,6 +1349,7 @@ export async function runCraftAction(
       knownCap !== null && knownCap < step.runs ? "sequential" : "multi_run";
     let runsCompletedInStep = 0;
     let stepJobsExecuted = 0;
+    let retryingAfterFallback = false;
     const stepItemIdsUsed: Array<number | string> = [];
     const seenStepItemIds = new Set<string>();
     const stepJobIds: Array<number | string> = [];
@@ -1363,7 +1383,13 @@ export async function runCraftAction(
         batchLimit !== null ? Math.min(runsRemaining, batchLimit) : runsRemaining;
 
       // Safety stop check before EVERY job (and between sequential jobs).
-      const preJobSafety = await checkSafetyStops(readBridge, options);
+      // Reuse the freshly evaluated pre-flight `safety` snapshot only on Step 1 Job 1
+      // to avoid 3 redundant serialized downstream RPCs right before starting.
+      const preJobSafety =
+        i === 0 && stepJobsExecuted === 0 && !retryingAfterFallback
+          ? safety
+          : await checkSafetyStops(readBridge, options);
+      retryingAfterFallback = false;
       if (!preJobSafety.safe) {
         return abortPayload({
           abort_reason: `Safety stop triggered before step ${i + 1} job ${stepJobsExecuted + 1} ("${step.recipe}", ${runsCompletedInStep}/${step.runs} run(s) done): ${preJobSafety.stops.map((s) => s.reason).join(" ")}`,
@@ -1428,6 +1454,17 @@ export async function runCraftAction(
       // - If pipe drops BEFORE dispatch (`dispatched === false`), reconnect & retry once.
       // - If pipe drops AFTER dispatch, NEVER double-execute — report unknown outcome.
       // - If facility rejects multi-run (`too_many_runs`), fall back cleanly to sequential jobs.
+      options.onKeepalive?.({
+        step: i + 1,
+        total_steps: plan.steps.length,
+        facility: step.facility,
+        recipe: step.recipe,
+        phase: "starting",
+        job_index: stepJobsExecuted + 1,
+        runs_done: runsCompletedInStep,
+        runs_total: step.runs,
+        message: `Starting "${step.recipe}" (${batchRuns} run(s)) on ${step.facility}...`,
+      });
       const startJobArgs = {
         module_id: facility.module_id,
         recipe_id: step.recipe_id,
@@ -1529,6 +1566,7 @@ export async function runCraftAction(
       }
 
       if (fallbackToSmallerBatch) {
+        retryingAfterFallback = true;
         continue;
       }
 
@@ -1543,6 +1581,7 @@ export async function runCraftAction(
             Math.min(batchRuns - 1, payloadMultiRejection.maxRuns),
           );
           stepMode = "sequential";
+          retryingAfterFallback = true;
           continue;
         }
         return abortPayload({
@@ -1704,6 +1743,26 @@ export async function runCraftAction(
           break;
         }
 
+        const liveState = readJobState(job) || "running";
+        const liveRunsDone = finiteNum(job.runs_done) ?? 0;
+        const liveSecsLeft = finiteNum(job.seconds_left ?? job.remaining_seconds);
+        options.onKeepalive?.({
+          step: i + 1,
+          total_steps: plan.steps.length,
+          facility: step.facility,
+          recipe: step.recipe,
+          phase: "polling",
+          job_index: stepJobsExecuted + 1,
+          runs_done: Math.min(step.runs, runsCompletedInStep + liveRunsDone),
+          runs_total: step.runs,
+          state: liveState,
+          seconds_left: liveSecsLeft,
+          message:
+            liveSecsLeft !== null
+              ? `Running "${step.recipe}" on ${step.facility} (${liveState}, ${Math.min(step.runs, runsCompletedInStep + liveRunsDone)}/${step.runs} runs, ~${Math.ceil(liveSecsLeft)}s left)...`
+              : `Running "${step.recipe}" on ${step.facility} (${liveState}, ${Math.min(step.runs, runsCompletedInStep + liveRunsDone)}/${step.runs} runs)...`,
+        });
+
         await sleep(pollIntervalMs);
       }
 
@@ -1730,6 +1789,19 @@ export async function runCraftAction(
 
       // Collect output into ship cargo (destination_id: 0) ONLY after a real job
       // was confirmed on the facility and reached ready/finished state.
+      options.onKeepalive?.({
+        step: i + 1,
+        total_steps: plan.steps.length,
+        facility: step.facility,
+        recipe: step.recipe,
+        phase: "collecting",
+        job_index: stepJobsExecuted + 1,
+        runs_done: Math.min(step.runs, runsCompletedInStep + actualRunsInJob),
+        runs_total: step.runs,
+        state: "ready",
+        seconds_left: 0,
+        message: `Collecting "${step.recipe}" output from ${step.facility}...`,
+      });
       try {
         await actionCaller.callActionTool("collect_output", {
           module_id: facility.module_id,

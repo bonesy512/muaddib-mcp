@@ -39,6 +39,10 @@ export function buildNavigatorSystemPrompt({ actionsEnabled }) {
     "  * Always preserve explicit quantities and run counts stated by the pilot (e.g., 'process 23 Bloom' -> pass `quantity: 23, runs: 23` to `plan_craft` and `craft`; 'craft 5 Optic' -> pass `quantity: 5`). NEVER default to `1` when the pilot stated an amount.",
     "  * When the pilot says 'all' (e.g., 'process all Bloom', 'craft all remaining Optic'), NEVER default to `1`. First inspect non-fuel cargo via `get_inventory` / `get_schemas` (excluding `is_fuel: true` stacks) to compute the exact maximum run count covered by non-fuel cargo, state that computed count explicitly, and pass that exact integer as `quantity` and `runs`.",
     "  * In sequential multi-step requests, preserve EVERY step's explicit quantity or computed 'all' count from planning through each step's dry-run preview.",
+    "- TIMEOUT != FAILURE (MANDATORY VERIFICATION RULE):",
+    "  * An MCP timeout or pipe drop during an action (`craft`, `raise_shield`) means `outcome_unknown` — NEVER assume failure ('nothing was printed') and NEVER assume success. The job may still be running, ready to collect, or already completed and collected in-game.",
+    "  * Always verify live game state via `get_inventory` and `list_industry` (or `get_schemas` facility job status) BEFORE reporting what happened.",
+    "  * NEVER auto-retry or immediately re-run a timed-out action; report only verified cargo quantities and facility job state, and let the pilot decide the next move.",
     "- Keep responses concise, grounded in returned tool data, and structured for a pilot flying in space.",
     "",
     actionBlock,
@@ -137,10 +141,52 @@ export function enforceModelToolPolicy(name, rawArgs, { actionsEnabled }) {
   };
 }
 
+export function isTimeoutError(err) {
+  if (!err) return false;
+  if (err.isTimeout === true || err.code === "mcp_timeout") return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /timed out after \d+ms|exceeded hard ceiling of \d+ms|\bmcp_timeout\b/i.test(msg);
+}
+
+function sumInventoryQuantity(inventoryPayload, itemName) {
+  const items = Array.isArray(inventoryPayload?.items) ? inventoryPayload.items : [];
+  if (!itemName) return null;
+  const targetLower = String(itemName).trim().toLowerCase();
+  if (!targetLower) return null;
+  let total = 0;
+  let matched = false;
+  for (const it of items) {
+    const n = String(it?.name ?? it?.type_name ?? "").trim().toLowerCase();
+    if (!n) continue;
+    if (n === targetLower || n.includes(targetLower)) {
+      const q = Number(it?.quantity);
+      if (Number.isFinite(q)) {
+        total += q;
+        matched = true;
+      }
+    }
+  }
+  return { total: Math.round(total * 1000) / 1000, matched };
+}
+
+function extractIndustryModules(payload) {
+  if (!payload || typeof payload !== "object") return [];
+  if (Array.isArray(payload.modules)) return payload.modules;
+  if (Array.isArray(payload.facilities)) return payload.facilities;
+  return [];
+}
+
 /**
  * Summarizes tool results into a compact one-line string for UI tool cards.
  */
 export function summarizeToolResult(name, parsed, isError) {
+  if (parsed?.outcome_unknown === true) {
+    const reason =
+      parsed?.abort_reason ??
+      parsed?.error?.message ??
+      "Timed out / outcome unknown — verify via get_inventory + list_industry before retrying.";
+    return `OUTCOME UNKNOWN: ${reason}`;
+  }
   if (isError || parsed?.error) {
     const code = parsed?.error?.code ?? (parsed?.aborted ? "aborted" : "error");
     const msg =
@@ -288,6 +334,7 @@ export class ConsoleSession {
     this.contents = [];
     this.pendingConfirmations = new Map();
     this.messages = [];
+    this.lastInventorySnapshot = null;
     this.busy = false;
   }
 
@@ -303,6 +350,7 @@ export class ConsoleSession {
     this.contents = [];
     this.pendingConfirmations.clear();
     this.messages = [];
+    this.lastInventorySnapshot = null;
   }
 
   recordChatMessage(role, text, meta = {}) {
@@ -326,6 +374,9 @@ export class ConsoleSession {
       tool,
       args: { ...args, confirm: false },
       preview,
+      preConfirmInventory: this.lastInventorySnapshot
+        ? JSON.parse(JSON.stringify(this.lastInventorySnapshot))
+        : null,
       status: "pending",
       createdAt: new Date().toISOString(),
     };
@@ -387,34 +438,53 @@ export class ConsoleSession {
     const callId = crypto.randomUUID();
     this.emit("tool_call", { id: callId, name, args: finalArgs });
     let res;
+    let timedOut = false;
     try {
       res = await this.mcp.callTool(name, finalArgs, { progressToken: callId });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      timedOut = isTimeoutError(err);
       const errPayload = {
+        ...(timedOut && allowConfirmed
+          ? { outcome_unknown: true, timed_out: true }
+          : {}),
         error: {
-          code: "tool_error",
+          code: timedOut ? "mcp_timeout" : "tool_error",
           message,
           retryable: false,
         },
       };
       res = {
         isError: true,
+        isTimeout: timedOut,
+        outcomeUnknown: Boolean(timedOut && allowConfirmed),
         parsed: errPayload,
         rawText: JSON.stringify(errPayload),
       };
     }
+    const outcomeUnknown = Boolean(
+      res.outcomeUnknown ||
+        res.parsed?.outcome_unknown === true ||
+        (timedOut && allowConfirmed),
+    );
     const isError = Boolean(
       res.isError ||
         res.parsed?.error ||
-        (allowConfirmed && (res.parsed?.aborted === true || res.parsed?.executed === false)),
+        (allowConfirmed &&
+          !outcomeUnknown &&
+          (res.parsed?.aborted === true || res.parsed?.executed === false)),
     );
+    if (!isError && name === "get_inventory" && res.parsed && typeof res.parsed === "object") {
+      this.lastInventorySnapshot = res.parsed;
+    }
     const summary = summarizeToolResult(name, res.parsed, isError);
     this.emit("tool_result", {
       id: callId,
       name,
       args: finalArgs,
-      isError,
+      isError: outcomeUnknown ? false : isError,
+      isTimeout: timedOut,
+      outcomeUnknown,
       summary,
       result: res.parsed,
     });
@@ -429,7 +499,129 @@ export class ConsoleSession {
       confirmation = this.createConfirmationCard(name, finalArgs, res.parsed);
     }
 
-    return { ...res, isError, confirmation };
+    return { ...res, isError, isTimeout: timedOut, outcomeUnknown, confirmation };
+  }
+
+  /**
+   * Strictly read-only post-timeout verification via `get_inventory` +
+   * `list_industry` (directly if exposed, otherwise via `get_schemas` which
+   * queries live `list_industry` and returns `facilities[]`). Never retries
+   * or dispatches any mutating tool.
+   */
+  async verifyActionOutcomeAfterTimeout(record, timeoutMessage) {
+    const targetName =
+      record.preview?.outputs_expected?.[0]?.name ??
+      record.preview?.plan?.steps?.at(-1)?.outputs?.[0]?.name ??
+      record.args?.target ??
+      null;
+    const expectedOutputQty =
+      typeof record.preview?.outputs_expected?.[0]?.quantity === "number"
+        ? record.preview.outputs_expected[0].quantity
+        : typeof record.preview?.plan?.steps?.at(-1)?.outputs?.[0]?.quantity === "number"
+          ? record.preview.plan.steps.at(-1).outputs[0].quantity
+          : null;
+    const expectedFacility =
+      record.preview?.plan?.selected_recipe?.facility ??
+      record.preview?.plan?.steps?.at(-1)?.facility ??
+      null;
+
+    // 1. Read live cargo via get_inventory (read-only).
+    const invOutcome = await this.invokeToolWithCards("get_inventory", {}, {
+      allowConfirmed: false,
+    });
+
+    // 2. Read live facility job status via list_industry (or get_schemas if list_industry is not directly exposed).
+    const toolNames = new Set((this.mcp.getTools?.() ?? []).map((t) => t.name));
+    const industryToolName = toolNames.has("list_industry")
+      ? "list_industry"
+      : "get_schemas";
+    const industryArgs =
+      industryToolName === "list_industry"
+        ? {}
+        : { ...(record.args?.target ? { target: record.args.target } : {}), max_missing: 0 };
+    const indOutcome = await this.invokeToolWithCards(
+      industryToolName,
+      industryArgs,
+      { allowConfirmed: false },
+    );
+
+    const modules = !indOutcome.isError ? extractIndustryModules(indOutcome.parsed) : [];
+    const targetFacilityMod =
+      (expectedFacility
+        ? modules.find(
+            (m) =>
+              String(m?.name ?? "").toLowerCase() ===
+              String(expectedFacility).toLowerCase(),
+          )
+        : null) ??
+      modules.find((m) => m?.job) ??
+      null;
+    const liveJob = targetFacilityMod?.job ?? null;
+    const liveJobState = liveJob
+      ? String(liveJob.state ?? liveJob.status ?? "running").toLowerCase()
+      : null;
+
+    const afterTargetInv = !invOutcome.isError
+      ? sumInventoryQuantity(invOutcome.parsed, targetName)
+      : null;
+    const beforeTargetInv = record.preConfirmInventory
+      ? sumInventoryQuantity(record.preConfirmInventory, targetName)
+      : null;
+    const inventoryDelta =
+      afterTargetInv && beforeTargetInv
+        ? Math.round((afterTargetInv.total - beforeTargetInv.total) * 1000) / 1000
+        : null;
+
+    let verdict = "unverified_check_in_game";
+    let summary = "";
+
+    if (liveJob && ["ready", "finished", "completed", "done", "awaiting_collection"].includes(liveJobState)) {
+      verdict = "job_ready_to_collect";
+      summary = `Craft timed out on MCP (${timeoutMessage}), but live ${industryToolName} confirms a READY job is waiting to be collected on ${targetFacilityMod?.name ?? expectedFacility ?? "facility"} — do NOT re-run craft; collect output in-game.`;
+    } else if (liveJob) {
+      verdict = "job_in_progress";
+      const secsPart =
+        typeof liveJob.seconds_left === "number"
+          ? `, ~${Math.ceil(liveJob.seconds_left)}s left`
+          : "";
+      summary = `Craft timed out on MCP (${timeoutMessage}), but live ${industryToolName} confirms the job is STILL ACTIVE (${liveJobState}${secsPart}) on ${targetFacilityMod?.name ?? expectedFacility ?? "facility"} — do NOT re-run craft.`;
+    } else if (inventoryDelta !== null && inventoryDelta > 0) {
+      verdict = "verified_completed";
+      summary = `Craft timed out on MCP (${timeoutMessage}), but live verification confirms NO active job on ${targetFacilityMod?.name ?? expectedFacility ?? "facility"} and cargo increased for ${targetName} (+${inventoryDelta}: ${beforeTargetInv.total} -> ${afterTargetInv.total}). Job completed and collected in-game; do NOT re-run craft.`;
+    } else if (
+      inventoryDelta !== null &&
+      inventoryDelta === 0 &&
+      !indOutcome.isError &&
+      !invOutcome.isError
+    ) {
+      verdict = "verified_no_job_no_change";
+      summary = `Craft timed out on MCP (${timeoutMessage}); live verification via get_inventory + ${industryToolName} found NO active or ready job on ${targetFacilityMod?.name ?? expectedFacility ?? "facility"} and 0 cargo change for ${targetName} (still ${afterTargetInv.total}). Confirm in-game before manually requesting a new craft — Muad'Dib will NOT auto-retry.`;
+    } else {
+      verdict = "unverified_check_in_game";
+      const cargoNote = afterTargetInv
+        ? `Current cargo holds ${afterTargetInv.total} ${targetName}.`
+        : "Current cargo could not be read cleanly.";
+      const indNote = !indOutcome.isError
+        ? `No active or ready job observed on ${targetFacilityMod?.name ?? expectedFacility ?? "facility"}.`
+        : `Facility job state could not be read (${industryToolName} error).`;
+      summary = `OUTCOME UNKNOWN after MCP timeout (${timeoutMessage}): ${indNote} ${cargoNote} Without a pre-craft inventory delta, Muad'Dib cannot confirm whether the job completed and collected or never ran — check in-game before retrying (no auto-retry).`;
+    }
+
+    return {
+      verdict,
+      outcome_unknown: true,
+      timeout_message: timeoutMessage,
+      checked_tools: ["get_inventory", industryToolName],
+      target: targetName,
+      expected_output_quantity: expectedOutputQty,
+      facility: targetFacilityMod?.name ?? expectedFacility ?? null,
+      facility_job: liveJob,
+      inventory_before: beforeTargetInv ? beforeTargetInv.total : null,
+      inventory_after: afterTargetInv ? afterTargetInv.total : null,
+      inventory_delta: inventoryDelta,
+      auto_retry_performed: false,
+      summary,
+    };
   }
 
   /**
@@ -607,12 +799,92 @@ export class ConsoleSession {
       throw err;
     }
 
-    // Consume the one-time token immediately before executing.
+    // Consume the one-time token immediately before executing — guarantees NO replay or auto-retry.
     record.status = "confirmed";
     const confirmedArgs = { ...record.args, confirm: true };
     const outcome = await this.invokeToolWithCards(record.tool, confirmedArgs, {
       allowConfirmed: true,
     });
+
+    // Timeout or post-dispatch pipe drop -> outcome_unknown: ALWAYS verify via read-only
+    // get_inventory + list_industry BEFORE reporting; NEVER claim failure/success unverified
+    // and NEVER auto-retry confirmation!
+    if (outcome.outcomeUnknown || outcome.isTimeout) {
+      record.status = "unknown";
+      const timeoutMsg =
+        outcome.parsed?.error?.message ??
+        outcome.parsed?.abort_reason ??
+        "Action call timed out or disconnected after dispatch.";
+      const verification = await this.verifyActionOutcomeAfterTimeout(
+        record,
+        timeoutMsg,
+      );
+
+      this.emit("confirm_resolved", {
+        confirmation_id: confirmationId,
+        tool: record.tool,
+        status: "unknown",
+        outcome_unknown: true,
+        verification,
+        result: outcome.parsed,
+        summary: verification.summary,
+      });
+
+      if (this.geminiConfigured && this.contents.length > 0) {
+        this.contents.push({
+          role: "user",
+          parts: [
+            {
+              text:
+                `Pilot clicked Confirm for ${record.tool}(${JSON.stringify(record.args)}), and the MCP call ended with OUTCOME UNKNOWN (${timeoutMsg}). ` +
+                `Mandatory read-only post-timeout verification ran (${verification.checked_tools.join(" + ")}): ${JSON.stringify(verification)}\n\n` +
+                "Report ONLY the verified facts concisely to the pilot. Timeout != failure: NEVER claim the craft failed or succeeded beyond what the verification proves, and DO NOT auto-retry or call any action tool.",
+            },
+          ],
+        });
+        // Text-only explanation turn (functionDeclarations: []) enforces ZERO model auto-retry after timeout!
+        const systemPrompt = buildNavigatorSystemPrompt({
+          actionsEnabled: this.actionsEnabled,
+        });
+        const summaryRes = await callGeminiGenerateContent({
+          apiKey: this.apiKey,
+          model: this.model,
+          systemPrompt,
+          contents: this.contents,
+          functionDeclarations: [],
+          fetchImpl: this.fetchImpl,
+        });
+        const sumParts = Array.isArray(summaryRes?.candidates?.[0]?.content?.parts)
+          ? summaryRes.candidates[0].content.parts
+          : [];
+        if (sumParts.length > 0) {
+          this.contents.push({ role: "model", parts: sumParts });
+        }
+        const assistantText =
+          sumParts
+            .filter((p) => typeof p?.text === "string" && p.text.trim().length > 0)
+            .map((p) => p.text.trim())
+            .join("\n\n") || verification.summary;
+        this.recordChatMessage("assistant", assistantText);
+        return {
+          status: "unknown",
+          outcome_unknown: true,
+          verification,
+          result: outcome.parsed,
+          followUp: { text: assistantText, awaitingConfirmation: false },
+        };
+      }
+
+      this.recordChatMessage("assistant", verification.summary);
+      return {
+        status: "unknown",
+        outcome_unknown: true,
+        verification,
+        result: outcome.parsed,
+        followUp: null,
+      };
+    }
+
     const didFail = Boolean(
       outcome.isError ||
         outcome.parsed?.error ||

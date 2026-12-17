@@ -9,7 +9,7 @@ import {
   buildNavigatorSystemPrompt,
   enforceModelToolPolicy,
 } from "./gemini.mjs";
-import { ACTION_TOOL_NAMES } from "./mcp-client.mjs";
+import { ACTION_TOOL_NAMES, MuaddibMcpClient } from "./mcp-client.mjs";
 import {
   formatChatLogMarkdown,
   formatExportFilename,
@@ -981,6 +981,281 @@ describe("Muad'Dib Console — bridge, safety gating, and sequential confirm flo
         { name: "craft", target: "Optic", quantity: 4, runs: 4, confirm: false },
         { name: "craft", target: "Optic", quantity: 4, runs: 4, confirm: true },
       ],
+    );
+  });
+
+  it("slow craft >actionTimeoutMs completes cleanly when progress keepalives stream", async () => {
+    const progressMessages = [];
+    const client = new MuaddibMcpClient({
+      mock: true,
+      env: { ...process.env, MUADDIB_ACTIONS: "1" },
+      requestTimeoutMs: 120,
+      actionTimeoutMs: 140,
+      maxActionTimeoutMs: 1500,
+      onProgress: (p) => progressMessages.push(p),
+    });
+
+    // Attach a fake stdio pipe so we test MuaddibMcpClient's exact timer & keepalive logic deterministically.
+    const written = [];
+    client.proc = {
+      stdin: {
+        writable: true,
+        write(chunk) {
+          written.push(JSON.parse(String(chunk).trim()));
+          return true;
+        },
+      },
+    };
+    client.status = "connected";
+
+    const callPromise = client.callTool(
+      "craft",
+      { target: "Structural Plate", runs: 2, confirm: true },
+      { progressToken: "tok-slow-craft" },
+    );
+
+    assert.equal(written.length, 1);
+    const reqId = written[0].id;
+    assert.equal(written[0].params._meta.progressToken, "tok-slow-craft");
+
+    // Stream 4 progress keepalives every 70ms (total 310ms > 140ms actionTimeoutMs!), then finish.
+    for (let i = 1; i <= 4; i++) {
+      await new Promise((r) => setTimeout(r, 70));
+      client.handleLine(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/progress",
+          params: {
+            progressToken: "tok-slow-craft",
+            progress: i,
+            total: 4,
+            message: `Running Structural Plate (${i}/4)...`,
+          },
+        }),
+      );
+    }
+
+    await new Promise((r) => setTimeout(r, 40));
+    client.handleLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: reqId,
+        result: {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                tool: "craft",
+                mode: "executed",
+                executed: true,
+                runs_completed: 2,
+              }),
+            },
+          ],
+        },
+      }),
+    );
+
+    const res = await callPromise;
+    assert.equal(res.isError, false);
+    assert.equal(res.parsed.mode, "executed");
+    assert.equal(res.parsed.runs_completed, 2);
+    assert.equal(progressMessages.length, 4);
+  });
+
+  it("timeout-then-verify success, timeout-then-verify no-job, and zero double execute after confirm timeout", async () => {
+    // 1. System prompt explicitly enforces TIMEOUT != FAILURE and mandatory verification.
+    const sysPrompt = buildNavigatorSystemPrompt({ actionsEnabled: true });
+    assert.match(sysPrompt, /TIMEOUT != FAILURE/i);
+    assert.match(sysPrompt, /outcome_unknown/i);
+    assert.match(sysPrompt, /get_inventory.*list_industry/i);
+    assert.match(sysPrompt, /NEVER auto-retry/i);
+
+    const makePlatePreview = () => ({
+      tool: "craft",
+      mode: "dry_run",
+      executed: false,
+      confirm_required: true,
+      can_execute_now: true,
+      target: "Structural Plate",
+      quantity: 2,
+      runs: 2,
+      total_runs: 2,
+      total_time_seconds: 10,
+      what_would_happen: ['Step 1: start_job "Structural Plate" (2 run(s), ~10s) on Emergency Printer'],
+      inputs_consumed: [{ name: "Structural Metal Density", required: 0.341, from_cargo: 0.341, unit: "m3", is_fuel: false }],
+      outputs_expected: [{ name: "Structural Plate", quantity: 300, unit: "units", yield_source: "estimate" }],
+      plan: {
+        target: "Structural Plate",
+        runs: 2,
+        total_time_seconds: 10,
+        selected_recipe: { facility: "Emergency Printer", recipe: "Structural Plate" },
+        steps: [
+          {
+            facility: "Emergency Printer",
+            recipe: "Structural Plate",
+            runs: 2,
+            outputs: [{ name: "Structural Plate", quantity: 300, unit: "units", yield_source: "estimate" }],
+          },
+        ],
+      },
+    });
+
+    // --- Scenario A: Timeout-then-verify SUCCESS (plates printed & collected in-game: 80 -> 380, no active job) ---
+    const callsA = [];
+    const emittedA = [];
+    const geminiPayloadsA = [];
+    let platesInCargoA = 80;
+
+    const mcpA = {
+      actionsEnabled: true,
+      getTools: () => [
+        { name: "get_inventory", description: "Inventory", inputSchema: { type: "object", properties: {} } },
+        { name: "get_schemas", description: "Schemas", inputSchema: { type: "object", properties: {} } },
+        { name: "craft", description: "Craft", inputSchema: { type: "object", properties: { target: { type: "string" }, runs: { type: "integer" }, confirm: { type: "boolean" } } } },
+      ],
+      async callTool(name, args) {
+        callsA.push({ name, args: { ...args } });
+        if (name === "get_inventory") {
+          return {
+            isError: false,
+            parsed: { items: [{ name: "Structural Plate", quantity: platesInCargoA, unit: "units" }] },
+            rawText: "{}",
+          };
+        }
+        if (name === "get_schemas") {
+          return {
+            isError: false,
+            parsed: {
+              craftable: [],
+              near_miss: [],
+              facilities: [{ name: "Emergency Printer", online: true, job: null }],
+            },
+            rawText: "{}",
+          };
+        }
+        if (name === "craft" && args.confirm === true) {
+          // Job actually finishes & mints 300 Structural Plates in-game, then MCP times out!
+          platesInCargoA = 380;
+          const err = new Error('MCP request "tools/call" timed out after 60000ms.');
+          err.code = "mcp_timeout";
+          err.isTimeout = true;
+          err.outcomeUnknown = true;
+          throw err;
+        }
+        return { isError: false, parsed: makePlatePreview(), rawText: "{}" };
+      },
+    };
+
+    const sessionA = new ConsoleSession({
+      mcp: mcpA,
+      apiKey: "mock-key",
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(init.body);
+        geminiPayloadsA.push(body);
+        return makeGeminiResponse([
+          { text: "Craft timed out on MCP, but verification confirmed +300 Structural Plate (80 -> 380) and no active printer job. Do not re-run." },
+        ]);
+      },
+      emit: (event, data) => emittedA.push({ event, data }),
+    });
+
+    // Capture pre-confirm inventory baseline, create dry-run card, seed chat history, then confirm.
+    await sessionA.invokeToolWithCards("get_inventory", {});
+    const cardA = sessionA.createConfirmationCard(
+      "craft",
+      { target: "Structural Plate", quantity: 2, runs: 2 },
+      makePlatePreview(),
+    );
+    sessionA.contents.push({ role: "user", parts: [{ text: "Print Structural Plate, 2 runs" }] });
+
+    const outcomeA = await sessionA.confirmPendingAction(cardA.id);
+    assert.equal(outcomeA.status, "unknown");
+    assert.equal(outcomeA.outcome_unknown, true);
+    assert.equal(outcomeA.verification.verdict, "verified_completed");
+    assert.equal(outcomeA.verification.inventory_before, 80);
+    assert.equal(outcomeA.verification.inventory_after, 380);
+    assert.equal(outcomeA.verification.inventory_delta, 300);
+    assert.equal(outcomeA.verification.auto_retry_performed, false);
+    assert.deepEqual(outcomeA.verification.checked_tools, ["get_inventory", "get_schemas"]);
+
+    // Verify NO double execute: craft(confirm:true) ran strictly ONCE, Gemini post-timeout turn had NO tools,
+    // and replaying the confirmation token is permanently blocked with 409!
+    assert.equal(
+      callsA.filter((c) => c.name === "craft" && c.args.confirm === true).length,
+      1,
+      "must NEVER auto-retry or double-execute craft after timeout",
+    );
+    assert.equal(geminiPayloadsA.length, 1);
+    assert.equal(geminiPayloadsA[0].tools, undefined, "post-timeout explanation turn must not expose action tools");
+    await assert.rejects(
+      () => sessionA.confirmPendingAction(cardA.id),
+      /already unknown/i,
+    );
+
+    const resolvedEventA = emittedA.find((e) => e.event === "confirm_resolved");
+    assert.equal(resolvedEventA.data.status, "unknown");
+    assert.equal(resolvedEventA.data.outcome_unknown, true);
+
+    // --- Scenario B: Timeout-then-verify NO-JOB (list_industry directly exposed -> job: null, cargo delta 0) ---
+    const callsB = [];
+    const mcpB = {
+      actionsEnabled: true,
+      getTools: () => [
+        { name: "get_inventory", description: "Inventory", inputSchema: { type: "object", properties: {} } },
+        { name: "list_industry", description: "Industry", inputSchema: { type: "object", properties: {} } },
+        { name: "craft", description: "Craft", inputSchema: { type: "object", properties: {} } },
+      ],
+      async callTool(name, args) {
+        callsB.push({ name, args: { ...args } });
+        if (name === "get_inventory") {
+          return {
+            isError: false,
+            parsed: { items: [{ name: "Structural Plate", quantity: 80, unit: "units" }] },
+            rawText: "{}",
+          };
+        }
+        if (name === "list_industry") {
+          return {
+            isError: false,
+            parsed: { modules: [{ module_id: 1002, name: "Emergency Printer", online: true, job: null }] },
+            rawText: "{}",
+          };
+        }
+        if (name === "craft" && args.confirm === true) {
+          const err = new Error('MCP request "tools/call" timed out after 300000ms.');
+          err.code = "mcp_timeout";
+          err.isTimeout = true;
+          throw err;
+        }
+        return { isError: false, parsed: makePlatePreview(), rawText: "{}" };
+      },
+    };
+
+    const sessionB = new ConsoleSession({ mcp: mcpB, apiKey: "" });
+    await sessionB.invokeToolWithCards("get_inventory", {});
+    const cardB = sessionB.createConfirmationCard(
+      "craft",
+      { target: "Structural Plate", quantity: 2, runs: 2 },
+      makePlatePreview(),
+    );
+
+    const outcomeB = await sessionB.confirmPendingAction(cardB.id);
+    assert.equal(outcomeB.status, "unknown");
+    assert.equal(outcomeB.outcome_unknown, true);
+    assert.equal(outcomeB.verification.verdict, "verified_no_job_no_change");
+    assert.equal(outcomeB.verification.inventory_delta, 0);
+    assert.equal(outcomeB.verification.facility_job, null);
+    assert.equal(outcomeB.verification.auto_retry_performed, false);
+    assert.deepEqual(outcomeB.verification.checked_tools, ["get_inventory", "list_industry"]);
+    assert.equal(
+      callsB.filter((c) => c.name === "craft" && c.args.confirm === true).length,
+      1,
+      "no-job verification must still NEVER auto-retry confirm",
+    );
+    await assert.rejects(
+      () => sessionB.confirmPendingAction(cardB.id),
+      /already unknown/i,
     );
   });
 });
