@@ -18,6 +18,7 @@ import {
 } from "./actions-downstream.js";
 import {
   evaluateSafetyStops,
+  resolveAndValidateStepItemIds,
   runCraftAction,
   runMinePreview,
   runRaiseShieldAction,
@@ -39,6 +40,7 @@ import {
   buildGhostProtocolArgs,
   detectDispatchModeFromToolNames,
   isAllowedDownstreamTool,
+  isPipeClosedError,
   mapDownstreamError,
   resolveProgramName,
 } from "./downstream.js";
@@ -90,7 +92,11 @@ import {
   parseSetupArgs,
   resolveDistIndexPath,
 } from "./setup.js";
-import { PLAN_CRAFT_MAX_DEPTH, buildCraftPlan } from "./planner.js";
+import {
+  PLAN_CRAFT_MAX_DEPTH,
+  buildCraftPlan,
+  resolveCargoStackVolumeM3,
+} from "./planner.js";
 import { computeStatusAlerts } from "./status.js";
 import {
   DEFAULT_LOCALE,
@@ -8724,6 +8730,671 @@ describe("Downstream compact-mode auto-detection & pre-dispatch enforcement", ()
       assert.match(text, /\[INFO\] Downstream dispatch mode: compact/);
       assert.match(text, /\[PASS\] Action pairing \(v2, program "muaddib-actions"\):.*\[dispatch: compact\]/);
     } finally {
+      await readServer.close();
+      await actionServer.close();
+    }
+  });
+});
+
+describe("Volume-based trait input resolution (per_run_m3 + qualifying_types)", () => {
+  const printableVolumeInput = {
+    name: "Any item carrying · Printable",
+    type_id: null,
+    qualifying_types: [
+      { type_id: 2001, type_name: "Bitumen" },
+      { type_id: 2002, type_name: "Polymer Resin" },
+    ],
+    per_run_m3: 0.2,
+    required: 0.2,
+    from_cargo: 0.2,
+    produced: 0,
+    to_gather: 0,
+    unit: "m3",
+  };
+
+  it("volume input selects smallest sufficient non-fuel qualifying stacks via volume, unit_volume, or density", () => {
+    assert.equal(resolveCargoStackVolumeM3({ quantity: 100, volume: 0.35 }), 0.35);
+    assert.equal(resolveCargoStackVolumeM3({ quantity: 100, unit_volume: 0.004 }), 0.4);
+    assert.equal(resolveCargoStackVolumeM3({ quantity: 500, density: 1000 }), 0.5);
+    assert.equal(resolveCargoStackVolumeM3({ quantity: 500 }), null);
+
+    const cargo = [
+      { item_id: "non-qual", type_id: 9999, type_name: "Ore", quantity: 1000, volume: 2.0, is_fuel: false },
+      { item_id: "short-vol", type_id: 2001, type_name: "Bitumen", quantity: 50, volume: 0.1, is_fuel: false },
+      { item_id: "big-vol", type_id: 2002, type_name: "Polymer Resin", quantity: 600, volume: 1.2, is_fuel: false },
+      { item_id: "best-fit", type_id: 2001, type_name: "Bitumen", quantity: 200, unit_volume: 0.00175, is_fuel: false }, // 0.35 m3
+    ];
+
+    const res = selectNonFuelItemIdsForStep(cargo, [printableVolumeInput]);
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.needsPreviewValidation, undefined);
+      assert.deepEqual(res.itemIds, ["best-fit"]);
+    }
+
+    // Same-type_id multi-stack volume sum when no single stack reaches 0.5 m3:
+    // type 2001 sums to 0.55 m3 (0.25 + 0.30 via density) < type 2002 sum 0.80 m3.
+    const splitCargo = [
+      { item_id: "p1", type_id: 2002, type_name: "Polymer Resin", quantity: 400, volume: 0.4, is_fuel: false },
+      { item_id: "p2", type_id: 2002, type_name: "Polymer Resin", quantity: 400, volume: 0.4, is_fuel: false },
+      { item_id: "b2", type_id: 2001, type_name: "Bitumen", quantity: 300, density: 1000, is_fuel: false }, // 0.30 m3
+      { item_id: "b1", type_id: 2001, type_name: "Bitumen", quantity: 250, density: 1000, is_fuel: false }, // 0.25 m3
+    ];
+    const splitRes = selectNonFuelItemIdsForStep(splitCargo, [
+      { ...printableVolumeInput, required: 0.5, from_cargo: 0.5 },
+    ]);
+    assert.equal(splitRes.ok, true);
+    if (splitRes.ok) {
+      assert.deepEqual(splitRes.itemIds, ["b1", "b2"]);
+    }
+  });
+
+  it("insufficient volume refuses safely with specific reason (and never mixes different qualifying types)", () => {
+    const shortCargo = [
+      { item_id: "short-bit", type_id: 2001, type_name: "Bitumen", quantity: 60, volume: 0.12, is_fuel: false },
+    ];
+    const shortRes = selectNonFuelItemIdsForStep(shortCargo, [printableVolumeInput]);
+    assert.equal(shortRes.ok, false);
+    if (!shortRes.ok) {
+      assert.match(shortRes.reason, /need 0\.2 m3, have 0\.12 m3/i);
+    }
+
+    const mixedShortCargo = [
+      { item_id: "b-short", type_id: 2001, type_name: "Bitumen", quantity: 60, volume: 0.12, is_fuel: false },
+      { item_id: "p-short", type_id: 2002, type_name: "Polymer Resin", quantity: 60, volume: 0.12, is_fuel: false },
+    ];
+    const mixedRes = selectNonFuelItemIdsForStep(mixedShortCargo, [printableVolumeInput]);
+    assert.equal(mixedRes.ok, false);
+
+    const noMatchCargo = [
+      { item_id: "iron", type_id: 5555, type_name: "Iron", quantity: 1000, volume: 5.0, is_fuel: false },
+    ];
+    const noMatchRes = selectNonFuelItemIdsForStep(noMatchCargo, [printableVolumeInput]);
+    assert.equal(noMatchRes.ok, false);
+  });
+
+  it("fuel stacks matching qualifying_types are strictly excluded for volume inputs", () => {
+    const cargoWithFuelAndNonFuel = [
+      { item_id: "fuel-vol", type_id: 2001, type_name: "Bitumen", quantity: 5000, volume: 5.0, is_fuel: true },
+      { item_id: "nonfuel-vol", type_id: 2002, type_name: "Polymer Resin", quantity: 400, volume: 0.4, is_fuel: false },
+    ];
+    const res = selectNonFuelItemIdsForStep(cargoWithFuelAndNonFuel, [printableVolumeInput]);
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.deepEqual(res.itemIds, ["nonfuel-vol"]);
+    }
+
+    const fuelOnlyCargo = [
+      { item_id: "fuel-only", type_id: 2001, type_name: "Bitumen", quantity: 5000, volume: 5.0, is_fuel: true },
+    ];
+    const refused = selectNonFuelItemIdsForStep(fuelOnlyCargo, [printableVolumeInput]);
+    assert.equal(refused.ok, false);
+    if (!refused.ok) {
+      assert.match(refused.reason, /fuel stacks are strictly excluded/i);
+    }
+  });
+
+  it("unknown cargo density validates via preview_recipe before start_job, executing when proven and refusing safely when unprovable", async () => {
+    const catalog = {
+      facilities: [
+        {
+          facility: { module_id: 800, name: "Emergency Printer", online: true },
+          recipes: [
+            {
+              recipe_id: 173,
+              name: "Building Foam",
+              kind: "print",
+              run_seconds: 1,
+              inputs_per_run: [
+                {
+                  index: 0,
+                  name: "Any item carrying · Printable",
+                  type_id: null,
+                  qualifying_types: [
+                    { type_id: 2001, type_name: "Bitumen" },
+                    { type_id: 2002, type_name: "Polymer Resin" },
+                  ],
+                  per_run_m3: 0.2,
+                  unit: "m3",
+                },
+              ],
+              outputs_per_run: [
+                { index: 0, name: "Building Foam", type_id: 89089, per_run: 8, unit: "units" },
+              ],
+            },
+          ],
+        },
+      ],
+      // Density / volume intentionally omitted from cargo payload!
+      cargo: [
+        { item_id: 301, type_id: 2001, type_name: "Bitumen", quantity: 500, unit: "kg", is_fuel: true },
+        { item_id: 302, type_id: 2002, type_name: "Polymer Resin", quantity: 250, unit: "kg", is_fuel: false },
+      ],
+    };
+
+    // Case 1: preview_recipe proves volume covers 1 run -> buildCraftPlan succeeds and runCraftAction validates before start_job
+    const previewCalls: Array<Record<string, unknown>> = [];
+    const planOk = await buildCraftPlan(catalog, "Building Foam", 1, async (args) => ({
+      runs: 1,
+      max_runs: 2,
+      seconds: 1,
+      outputs: [{ type_id: 89089, name: "Building Foam", quantity: 8, unit: "units" }],
+    }));
+    assert.equal(planOk.found, true);
+    assert.equal(planOk.blockers.length, 0);
+    assert.equal(planOk.steps[0].inputs[0].per_run_m3, 0.2);
+
+    let pollCount = 0;
+    const okBridge: Bridge = {
+      async connect() {},
+      async capabilities() {
+        return [];
+      },
+      async request<T>(method: string): Promise<T> {
+        if (method === "plan_craft") return planOk as T;
+        throw new BridgeError("capability_unavailable", `Unexpected ${method}`);
+      },
+      async callAllowlistedDownstream<T>(
+        toolName: string,
+        args?: Record<string, unknown>,
+      ): Promise<T> {
+        if (toolName === "get_vitals") {
+          return { hull_hp: 2000, hull_damage: 0, fuel: 1500, fuel_capacity: 2000, fuel_minutes_left: 400 } as T;
+        }
+        if (toolName === "get_temperature") {
+          return { internal: 30, external: 20, overheat_at: 500, state: "frozen" } as T;
+        }
+        if (toolName === "list_targets") {
+          return { attacking_me: [], targeted_by: [], locked: [], locking: [] } as T;
+        }
+        if (toolName === "list_industry") {
+          pollCount++;
+          return {
+            modules: [
+              {
+                module_id: 800,
+                name: "Emergency Printer",
+                online: true,
+                job: pollCount === 1 ? null : { state: "ready" },
+              },
+            ],
+          } as T;
+        }
+        if (toolName === "list_cargo") {
+          return { items: catalog.cargo } as T;
+        }
+        if (toolName === "preview_recipe") {
+          previewCalls.push(args ?? {});
+          return { runs: 1, max_runs: 2, seconds: 1, outputs: [] } as T;
+        }
+        throw new BridgeError("capability_unavailable", `Unexpected ${toolName}`);
+      },
+    };
+
+    const innerCaller = new MockActionCaller();
+    const actionCalls: Array<{ tool: string; args: Record<string, unknown> }> = [];
+    const spyActionCaller = {
+      async connect() {},
+      async close() {},
+      async callActionTool<T = unknown>(
+        tool: string,
+        args: Record<string, unknown> = {},
+      ): Promise<T> {
+        actionCalls.push({ tool, args });
+        return innerCaller.callActionTool<T>(tool, args);
+      },
+    };
+
+    const execRes = await runCraftAction(
+      okBridge,
+      spyActionCaller,
+      { target: "Building Foam", quantity: 1, confirm: true },
+      { pollIntervalMs: 1, maxPollsPerStep: 5, sleep: async () => {} },
+    );
+    assert.equal(execRes.mode, "executed");
+    assert.equal(execRes.executed, true);
+    assert.equal(previewCalls.length, 1);
+    assert.deepEqual(previewCalls[0].item_ids, [302]); // fuel stack 301 excluded!
+    const startCall = actionCalls.find((c) => c.tool === "start_job");
+    assert.ok(startCall);
+    assert.deepEqual(startCall.args.item_ids, [302]);
+
+    // Case 2: preview_recipe refuses (NotEnoughMaterial / max_runs: 0) -> aborts safely BEFORE start_job!
+    const failActionCalls: string[] = [];
+    const failBridge: Bridge = {
+      ...okBridge,
+      async callAllowlistedDownstream<T>(
+        toolName: string,
+        args?: Record<string, unknown>,
+      ): Promise<T> {
+        if (toolName === "preview_recipe") {
+          return { runs: 0, max_runs: 0 } as T;
+        }
+        if (toolName === "list_industry") {
+          return {
+            modules: [{ module_id: 800, name: "Emergency Printer", online: true, job: null }],
+          } as T;
+        }
+        return okBridge.callAllowlistedDownstream!(toolName, args);
+      },
+    };
+    const failRes = await runCraftAction(
+      failBridge,
+      {
+        async connect() {},
+        async close() {},
+        async callActionTool<T = unknown>(tool: string): Promise<T> {
+          failActionCalls.push(tool);
+          return {} as T;
+        },
+      },
+      { target: "Building Foam", quantity: 1, confirm: true },
+    );
+    assert.equal(failRes.mode, "aborted");
+    assert.equal(failRes.executed, false);
+    assert.equal(failActionCalls.length, 0, "start_job must NEVER be called when volume cannot be proven");
+    assert.match(String(failRes.abort_reason ?? ""), /Volume could not be proven via preview_recipe/i);
+
+    // Direct resolveAndValidateStepItemIds refusal when preview_recipe throws no_run
+    const throwBridge: Bridge = {
+      ...okBridge,
+      async callAllowlistedDownstream<T>(toolName: string): Promise<T> {
+        if (toolName === "preview_recipe") {
+          throw new BridgeError("capability_unavailable", "no_run: NotEnoughMaterial");
+        }
+        return {} as T;
+      },
+    };
+    const directRefusal = await resolveAndValidateStepItemIds(
+      throwBridge,
+      catalog.cargo,
+      planOk.steps[0],
+      800,
+    );
+    assert.equal(directRefusal.ok, false);
+    if (!directRefusal.ok) {
+      assert.match(directRefusal.reason, /NotEnoughMaterial/);
+    }
+  });
+
+  it("exact type_id and kg trait selection paths remain unchanged", () => {
+    const kgTraitInput = {
+      name: "Any item carrying · Optical Transmission",
+      type_id: null,
+      qualifying_types: [{ type_id: 1001, type_name: "Clear Quartz" }],
+      required: 480,
+      from_cargo: 480,
+      produced: 0,
+      to_gather: 0,
+      unit: "kg",
+    };
+    const exactInput = {
+      name: "Structural Plate",
+      type_id: 98214,
+      required: 500,
+      from_cargo: 500,
+      produced: 0,
+      to_gather: 0,
+      unit: "count",
+    };
+    const cargo = [
+      { item_id: "q-big", type_id: 1001, type_name: "Clear Quartz", quantity: 1000, is_fuel: false },
+      { item_id: "q-fit", type_id: 1001, type_name: "Clear Quartz", quantity: 500, is_fuel: false },
+      { item_id: "p-small", type_id: 98214, type_name: "Structural Plate", quantity: 400, is_fuel: false },
+      { item_id: "p-large", type_id: 98214, type_name: "Structural Plate", quantity: 600, is_fuel: false },
+    ];
+    const res = selectNonFuelItemIdsForStep(cargo, [kgTraitInput, exactInput]);
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.needsPreviewValidation, undefined);
+      assert.deepEqual(res.itemIds, ["q-fit", "p-large"]);
+    }
+  });
+});
+
+describe("Downstream pipe resilience, reconnect retry, no double-execute, and call serialization", () => {
+  it("pipe drop ('pipe to the client failed') clears latch, reconnects once, and retries read-only calls once (stopping after 1 retry)", async () => {
+    assert.equal(isPipeClosedError(new Error("pipe to the client failed")), true);
+    assert.equal(
+      isPipeClosedError(new BridgeError("api_disabled", "API disabled")),
+      false,
+    );
+    assert.equal(
+      isPipeClosedError(new BridgeError("permission_denied", "not_paired")),
+      false,
+    );
+
+    const servers: McpServer[] = [];
+    let connectCount = 0;
+    let vitalsCalls = 0;
+
+    const downstream = new DownstreamClient({
+      transportFactory: () => {
+        connectCount++;
+        const attemptNum = connectCount;
+        const server = new McpServer({
+          name: `pipe-read-server-${attemptNum}`,
+          version: "1.0.0",
+        });
+        server.registerTool(
+          "get_vitals",
+          { description: "Vitals", inputSchema: {} },
+          async () => {
+            vitalsCalls++;
+            if (attemptNum === 1) {
+              return {
+                isError: true,
+                content: [{ type: "text", text: "pipe to the client failed" }],
+              };
+            }
+            return {
+              content: [{ type: "text", text: JSON.stringify({ hull_hp: 1500, hull_damage: 0 }) }],
+            };
+          },
+        );
+        const [clientTransport, serverTransport] =
+          InMemoryTransport.createLinkedPair();
+        void server.connect(serverTransport);
+        servers.push(server);
+        return clientTransport;
+      },
+    });
+
+    try {
+      await downstream.connect();
+      assert.equal(connectCount, 1);
+
+      const vitals = await downstream.callTool<{ hull_hp: number }>("get_vitals");
+      assert.equal(vitals.hull_hp, 1500);
+      assert.equal(connectCount, 2, "must reconnect exactly once on pipe drop");
+      assert.equal(vitalsCalls, 2, "must retry read call exactly once");
+    } finally {
+      await downstream.close();
+      await Promise.all(servers.map((s) => s.close()));
+    }
+
+    // If BOTH initial call and single retry fail with pipe closed, stops after 1 retry (no loop).
+    const failServers: McpServer[] = [];
+    let failConnects = 0;
+    let failCalls = 0;
+    const alwaysBroken = new DownstreamClient({
+      transportFactory: () => {
+        failConnects++;
+        const server = new McpServer({ name: `broken-${failConnects}`, version: "1.0.0" });
+        server.registerTool(
+          "get_vitals",
+          { description: "Vitals", inputSchema: {} },
+          async () => {
+            failCalls++;
+            return {
+              isError: true,
+              content: [{ type: "text", text: "pipe to the client failed" }],
+            };
+          },
+        );
+        const [c, s] = InMemoryTransport.createLinkedPair();
+        void server.connect(s);
+        failServers.push(server);
+        return c;
+      },
+    });
+    try {
+      await alwaysBroken.connect();
+      await assert.rejects(
+        () => alwaysBroken.callTool("get_vitals"),
+        (err: unknown) =>
+          err instanceof BridgeError &&
+          err.code === "not_connected" &&
+          err.retryable === false,
+      );
+      assert.equal(failConnects, 2);
+      assert.equal(failCalls, 2);
+    } finally {
+      await alwaysBroken.close();
+      await Promise.all(failServers.map((s) => s.close()));
+    }
+  });
+
+  it("action execution retries once if pipe drops BEFORE start_job is dispatched, and reports unknown outcome without double-executing if pipe drops AFTER dispatch", async () => {
+    const plan = await buildCraftPlan(
+      {
+        facilities: [
+          {
+            facility: { module_id: 700, name: "Emergency Printer", online: true },
+            recipes: [
+              {
+                recipe_id: 70,
+                name: "Optic",
+                kind: "print",
+                run_seconds: 1,
+                inputs_per_run: [
+                  { index: 0, type_id: 98214, name: "Structural Plate", per_run: 100, unit: "count" },
+                ],
+                outputs_per_run: [
+                  { index: 0, type_id: 98216, name: "Optic", per_run: 12, unit: "units" },
+                ],
+              },
+            ],
+          },
+        ],
+        cargo: [
+          { item_id: 501, type_id: 98214, type_name: "Structural Plate", quantity: 500, unit: "count", is_fuel: false },
+        ],
+      },
+      "Optic",
+      1,
+    );
+
+    const makeReadBridge = (): Bridge => {
+      let indPoll = 0;
+      return {
+        async connect() {},
+        async capabilities() {
+          return [];
+        },
+        async request<T>(method: string): Promise<T> {
+          if (method === "plan_craft") return plan as T;
+          throw new BridgeError("capability_unavailable", method);
+        },
+        async callAllowlistedDownstream<T>(toolName: string): Promise<T> {
+          if (toolName === "get_vitals") {
+            return { hull_hp: 2000, hull_damage: 0, fuel: 1500, fuel_capacity: 2000, fuel_minutes_left: 500 } as T;
+          }
+          if (toolName === "get_temperature") {
+            return { internal: 20, external: 15, overheat_at: 500, state: "frozen" } as T;
+          }
+          if (toolName === "list_targets") {
+            return { attacking_me: [], targeted_by: [], locked: [], locking: [] } as T;
+          }
+          if (toolName === "list_industry") {
+            indPoll++;
+            return {
+              modules: [
+                {
+                  module_id: 700,
+                  name: "Emergency Printer",
+                  online: true,
+                  job: indPoll === 1 ? null : { state: "ready" },
+                },
+              ],
+            } as T;
+          }
+          if (toolName === "list_cargo") {
+            return {
+              items: [
+                { item_id: 501, type_id: 98214, type_name: "Structural Plate", quantity: 500, unit: "count", is_fuel: false },
+              ],
+            } as T;
+          }
+          throw new BridgeError("capability_unavailable", toolName);
+        },
+      };
+    };
+
+    // Case A: Pipe drops BEFORE start_job is dispatched (during connect) -> reconnects once and executes ONCE!
+    let preConnectAttempts = 0;
+    let preStartJobCalls = 0;
+    const preDropCaller = {
+      async connect() {
+        preConnectAttempts++;
+        if (preConnectAttempts === 1) {
+          throw new BridgeError("not_connected", "pipe to the client failed", {
+            dispatched: false,
+          });
+        }
+      },
+      async close() {},
+      async callActionTool<T = unknown>(name: string): Promise<T> {
+        if (name === "start_job") preStartJobCalls++;
+        return { ok: true } as T;
+      },
+    };
+    const preRes = await runCraftAction(
+      makeReadBridge(),
+      preDropCaller,
+      { target: "Optic", quantity: 1, confirm: true },
+      { pollIntervalMs: 1, maxPollsPerStep: 5, sleep: async () => {} },
+    );
+    assert.equal(preRes.mode, "executed");
+    assert.equal(preRes.executed, true);
+    assert.equal(preConnectAttempts, 2);
+    assert.equal(preStartJobCalls, 1);
+
+    // Case B: Pipe drops AFTER start_job is dispatched (in-flight on real ActionDownstreamClient)
+    // -> reports outcome_unknown: true and NEVER double-executes start_job!
+    const actionServers: McpServer[] = [];
+    let postStartJobCount = 0;
+    const postDropActionClient = new ActionDownstreamClient({
+      transportFactory: () => {
+        const s = new McpServer({ name: "post-drop-actions", version: "1.0.0" });
+        s.registerTool(
+          "start_job",
+          {
+            description: "Start job",
+            inputSchema: {
+              module_id: z.union([z.number(), z.string()]),
+              recipe_id: z.union([z.number(), z.string()]),
+              runs: z.number(),
+              item_ids: z.array(z.union([z.number(), z.string()])),
+            },
+          },
+          async () => {
+            postStartJobCount++;
+            return {
+              isError: true,
+              content: [{ type: "text", text: "pipe to the client failed" }],
+            };
+          },
+        );
+        const [c, srvT] = InMemoryTransport.createLinkedPair();
+        void s.connect(srvT);
+        actionServers.push(s);
+        return c;
+      },
+    });
+
+    try {
+      const postRes = await runCraftAction(
+        makeReadBridge(),
+        postDropActionClient,
+        { target: "Optic", quantity: 1, confirm: true },
+        { pollIntervalMs: 1, maxPollsPerStep: 5, sleep: async () => {} },
+      );
+      assert.equal(postRes.mode, "aborted");
+      assert.equal(postRes.aborted, true);
+      assert.equal(postRes.outcome_unknown, true);
+      assert.equal(postRes.retryable, false);
+      assert.match(String(postRes.abort_reason ?? ""), /outcome is unknown.*prevent double-execution/i);
+      assert.equal(
+        postStartJobCount,
+        1,
+        "start_job MUST be dispatched at most once when pipe drops after dispatch",
+      );
+    } finally {
+      await postDropActionClient.close();
+      await Promise.all(actionServers.map((s) => s.close()));
+    }
+  });
+
+  it("serializes concurrent downstream calls per client so telemetry polls cannot interleave with craft polling", async () => {
+    let activeRead = 0;
+    let maxConcurrentRead = 0;
+    const readOrder: string[] = [];
+
+    const readServer = new McpServer({ name: "serial-read-server", version: "1.0.0" });
+    const registerDelayed = (name: string, delayMs: number) => {
+      readServer.registerTool(name, { description: name, inputSchema: {} }, async () => {
+        activeRead++;
+        maxConcurrentRead = Math.max(maxConcurrentRead, activeRead);
+        readOrder.push(`start:${name}`);
+        await new Promise((r) => setTimeout(r, delayMs));
+        readOrder.push(`end:${name}`);
+        activeRead--;
+        return { content: [{ type: "text", text: JSON.stringify({ ok: name }) }] };
+      });
+    };
+    registerDelayed("get_vitals", 25);
+    registerDelayed("list_industry", 10);
+    registerDelayed("get_temperature", 5);
+
+    const [rc, rs] = InMemoryTransport.createLinkedPair();
+    await readServer.connect(rs);
+    const readClient = new DownstreamClient({ transport: rc });
+
+    let activeAction = 0;
+    let maxConcurrentAction = 0;
+    const actionOrder: string[] = [];
+    const actionServer = new McpServer({ name: "serial-action-server", version: "1.0.0" });
+    for (const [name, delayMs] of [
+      ["start_job", 20],
+      ["collect_output", 5],
+    ] as const) {
+      actionServer.registerTool(name, { description: name, inputSchema: {} }, async () => {
+        activeAction++;
+        maxConcurrentAction = Math.max(maxConcurrentAction, activeAction);
+        actionOrder.push(`start:${name}`);
+        await new Promise((r) => setTimeout(r, delayMs));
+        actionOrder.push(`end:${name}`);
+        activeAction--;
+        return { content: [{ type: "text", text: JSON.stringify({ ok: name }) }] };
+      });
+    }
+    const [ac, as] = InMemoryTransport.createLinkedPair();
+    await actionServer.connect(as);
+    const actionClient = new ActionDownstreamClient({ transport: ac });
+
+    try {
+      await readClient.connect();
+      await Promise.all([
+        readClient.callTool("get_vitals"),
+        readClient.callTool("list_industry"),
+        readClient.callTool("get_temperature"),
+      ]);
+      assert.equal(maxConcurrentRead, 1, "DownstreamClient calls must never interleave");
+      assert.deepEqual(readOrder, [
+        "start:get_vitals",
+        "end:get_vitals",
+        "start:list_industry",
+        "end:list_industry",
+        "start:get_temperature",
+        "end:get_temperature",
+      ]);
+
+      await actionClient.connect();
+      await Promise.all([
+        actionClient.callActionTool("start_job", {}),
+        actionClient.callActionTool("collect_output", {}),
+      ]);
+      assert.equal(maxConcurrentAction, 1, "ActionDownstreamClient calls must never interleave");
+      assert.deepEqual(actionOrder, [
+        "start:start_job",
+        "end:start_job",
+        "start:collect_output",
+        "end:collect_output",
+      ]);
+    } finally {
+      await readClient.close();
+      await actionClient.close();
       await readServer.close();
       await actionServer.close();
     }

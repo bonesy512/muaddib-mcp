@@ -51,7 +51,73 @@ export interface PlannerCargoItem {
   quantity: number;
   unit: string;
   volume?: number;
+  volume_m3?: number;
+  unit_volume?: number;
+  volume_per_unit?: number;
+  density?: number;
+  density_kg_per_m3?: number;
   is_fuel?: boolean;
+}
+
+/**
+ * Computes total stack volume in m³ strictly from volume/density fields present
+ * on a cargo stack payload. Returns `null` when volume/density cannot be proven
+ * (never invents or guesses density).
+ */
+export function resolveCargoStackVolumeM3(item: {
+  quantity?: unknown;
+  volume?: unknown;
+  volume_m3?: unknown;
+  unit_volume?: unknown;
+  volume_per_unit?: unknown;
+  density?: unknown;
+  density_kg_per_m3?: unknown;
+}): number | null {
+  const directVol =
+    typeof item.volume === "number" && Number.isFinite(item.volume) && item.volume > 0
+      ? item.volume
+      : typeof item.volume_m3 === "number" &&
+          Number.isFinite(item.volume_m3) &&
+          item.volume_m3 > 0
+        ? item.volume_m3
+        : null;
+  if (directVol !== null) {
+    return directVol;
+  }
+
+  const qty =
+    typeof item.quantity === "number" && Number.isFinite(item.quantity) && item.quantity > 0
+      ? item.quantity
+      : null;
+  if (qty === null) return null;
+
+  const perUnitVol =
+    typeof item.unit_volume === "number" &&
+    Number.isFinite(item.unit_volume) &&
+    item.unit_volume > 0
+      ? item.unit_volume
+      : typeof item.volume_per_unit === "number" &&
+          Number.isFinite(item.volume_per_unit) &&
+          item.volume_per_unit > 0
+        ? item.volume_per_unit
+        : null;
+  if (perUnitVol !== null) {
+    return qty * perUnitVol;
+  }
+
+  const density =
+    typeof item.density === "number" && Number.isFinite(item.density) && item.density > 0
+      ? item.density
+      : typeof item.density_kg_per_m3 === "number" &&
+          Number.isFinite(item.density_kg_per_m3) &&
+          item.density_kg_per_m3 > 0
+        ? item.density_kg_per_m3
+        : null;
+  if (density !== null) {
+    return qty / density;
+  }
+
+  return null;
 }
 
 export interface PlannerCatalog {
@@ -102,6 +168,7 @@ export interface CraftStepInput {
   name: string;
   type_id: number | null;
   qualifying_types?: PlannerQualifyingType[];
+  per_run_m3?: number;
   required: number | null;
   from_cargo: number;
   produced: number;
@@ -283,12 +350,9 @@ function buildNonFuelPool(cargo: PlannerCargoItem[]) {
       typeof item.quantity === "number" && Number.isFinite(item.quantity)
         ? item.quantity
         : 0;
-    const vol =
-      typeof item.volume === "number" && Number.isFinite(item.volume)
-        ? item.volume
-        : 0;
-    const hasVol =
-      typeof item.volume === "number" && Number.isFinite(item.volume);
+    const resolvedVol = resolveCargoStackVolumeM3(item);
+    const vol = resolvedVol ?? 0;
+    const hasVol = resolvedVol !== null;
 
     const existingById =
       typeof item.type_id === "number" ? byTypeId.get(item.type_id) : undefined;
@@ -353,11 +417,22 @@ function countMissingInputsSnapshot(
         ? inp.per_run_m3
         : null;
     if (perRunM3 !== null) {
-      const holding =
-        typeof inp.type_id === "number"
-          ? pool.byTypeId.get(inp.type_id)
-          : undefined;
-      if (!holding || !holding.has_volume || holding.volume_m3 < perRunM3 * runs) {
+      const neededM3 = perRunM3 * runs;
+      if (typeof inp.type_id === "number") {
+        const holding = pool.byTypeId.get(inp.type_id);
+        if (!holding || !holding.has_volume || holding.volume_m3 < neededM3) {
+          missing++;
+        }
+      } else if (
+        Array.isArray(inp.qualifying_types) &&
+        inp.qualifying_types.length > 0
+      ) {
+        const ok = inp.qualifying_types.some((qt) => {
+          const h = pool.byTypeId.get(qt.type_id);
+          return Boolean(h && h.has_volume && h.volume_m3 >= neededM3);
+        });
+        if (!ok) missing++;
+      } else {
         missing++;
       }
       continue;
@@ -726,22 +801,200 @@ export async function buildCraftPlan(
       // Volume-based density-dependent input (per_run_m3)
       if (perRunM3 !== null) {
         const requiredM3 = round3(perRunM3 * runs);
-        const holding =
-          inputTypeId !== null ? pool.byTypeId.get(inputTypeId) : undefined;
-        if (holding && holding.has_volume && holding.volume_m3 >= requiredM3) {
-          holding.volume_m3 = round3(holding.volume_m3 - requiredM3);
-          for (const id of holding.item_ids) matchedItemIds.add(id);
+        const volQualifyingTypes =
+          inputTypeId === null &&
+          Array.isArray(rawInput.qualifying_types) &&
+          rawInput.qualifying_types.length > 0
+            ? rawInput.qualifying_types.map((qt) => ({
+                type_id: qt.type_id,
+                type_name: qt.type_name,
+              }))
+            : undefined;
+
+        if (inputTypeId !== null) {
+          const holding = pool.byTypeId.get(inputTypeId);
+          if (holding && holding.has_volume && holding.volume_m3 >= requiredM3) {
+            holding.volume_m3 = round3(holding.volume_m3 - requiredM3);
+            for (const id of holding.item_ids) matchedItemIds.add(id);
+            stepInputs.push({
+              name: inputName,
+              type_id: inputTypeId,
+              per_run_m3: perRunM3,
+              required: requiredM3,
+              from_cargo: requiredM3,
+              produced: 0,
+              to_gather: 0,
+              unit: "m3",
+            });
+            continue;
+          }
+          allInputsFromCargo = false;
+          const haveVol = holding && holding.has_volume ? holding.volume_m3 : 0;
+          const reason =
+            holding && holding.has_volume
+              ? `Insufficient non-fuel volume for "${inputName}" (need ${requiredM3} m3, have ${haveVol} m3).`
+              : "Volume-based input (per_run_m3) is density-dependent and cannot be resolved automatically from non-fuel cargo.";
+          addBlocker({
+            kind: "unknown_input_shape",
+            recipe: recipe.name,
+            item: inputName,
+            message: `${recipe.name} (${inputName}): ${reason}`,
+          });
+          addToShoppingList(inputName, inputTypeId, requiredM3, "m3", haveVol, reason);
           stepInputs.push({
             name: inputName,
             type_id: inputTypeId,
+            per_run_m3: perRunM3,
             required: requiredM3,
-            from_cargo: requiredM3,
+            from_cargo: haveVol,
             produced: 0,
-            to_gather: 0,
+            to_gather: round3(Math.max(0, requiredM3 - haveVol)),
             unit: "m3",
+            note: reason,
           });
           continue;
         }
+
+        // Trait-based volume input (type_id: null + qualifying_types + per_run_m3)
+        if (volQualifyingTypes) {
+          const matchingHoldings: NonFuelPoolEntry[] = [];
+          for (const qt of volQualifyingTypes) {
+            const h = pool.byTypeId.get(qt.type_id);
+            if (h && !matchingHoldings.includes(h)) {
+              matchingHoldings.push(h);
+            }
+          }
+
+          // 1. Resolve from known non-fuel cargo volume/density (smallest sufficient first)
+          const sufficientKnown = matchingHoldings
+            .filter((h) => h.has_volume && h.volume_m3 >= requiredM3)
+            .sort((a, b) => a.volume_m3 - b.volume_m3);
+
+          if (sufficientKnown.length > 0) {
+            const chosen = sufficientKnown[0];
+            chosen.volume_m3 = round3(chosen.volume_m3 - requiredM3);
+            for (const id of chosen.item_ids) matchedItemIds.add(id);
+            stepInputs.push({
+              name: inputName,
+              type_id: null,
+              qualifying_types: volQualifyingTypes,
+              per_run_m3: perRunM3,
+              required: requiredM3,
+              from_cargo: requiredM3,
+              produced: 0,
+              to_gather: 0,
+              unit: "m3",
+            });
+            continue;
+          }
+
+          // 2. If density/volume is unknown in cargo for qualifying non-fuel stacks,
+          // validate via preview_recipe when facility is online.
+          const unknownVolHoldings = matchingHoldings
+            .filter((h) => !h.has_volume && h.item_ids.length > 0)
+            .sort((a, b) => a.remaining_quantity - b.remaining_quantity);
+
+          let previewValidatedHolding: NonFuelPoolEntry | null = null;
+          if (unknownVolHoldings.length > 0 && previewFn && facility.online) {
+            for (const candidate of unknownVolHoldings) {
+              try {
+                const candidatePreview = await previewFn({
+                  module_id: facility.module_id,
+                  recipe_id: recipe.recipe_id,
+                  item_ids: [...matchedItemIds, ...candidate.item_ids],
+                  runs,
+                });
+                const maxRuns =
+                  typeof candidatePreview?.max_runs === "number"
+                    ? candidatePreview.max_runs
+                    : null;
+                const prevRuns =
+                  typeof candidatePreview?.runs === "number"
+                    ? candidatePreview.runs
+                    : null;
+                const provedSufficient =
+                  candidatePreview !== null &&
+                  ((maxRuns !== null && maxRuns >= runs && (prevRuns === null || prevRuns >= runs)) ||
+                    (maxRuns === null && prevRuns !== null && prevRuns >= runs));
+                if (provedSufficient) {
+                  previewValidatedHolding = candidate;
+                  break;
+                }
+              } catch (e) {
+                if (
+                  typeof e === "object" &&
+                  e !== null &&
+                  "code" in e &&
+                  ["api_disabled", "permission_denied", "not_connected"].includes(
+                    String((e as { code: unknown }).code),
+                  )
+                ) {
+                  throw e;
+                }
+              }
+            }
+          }
+
+          if (previewValidatedHolding) {
+            for (const id of previewValidatedHolding.item_ids) {
+              matchedItemIds.add(id);
+            }
+            stepInputs.push({
+              name: inputName,
+              type_id: null,
+              qualifying_types: volQualifyingTypes,
+              per_run_m3: perRunM3,
+              required: requiredM3,
+              from_cargo: requiredM3,
+              produced: 0,
+              to_gather: 0,
+              unit: "m3",
+              note: "Volume validated via preview_recipe (cargo density omitted).",
+            });
+            continue;
+          }
+
+          // 3. Could not prove sufficient non-fuel volume -> refuse safely with specific reason.
+          allInputsFromCargo = false;
+          const bestKnownVol = matchingHoldings
+            .filter((h) => h.has_volume)
+            .reduce((best, h) => Math.max(best, h.volume_m3), 0);
+          const reason =
+            unknownVolHoldings.length > 0
+              ? `Volume-based trait input "${inputName}" (${requiredM3} m3) has unknown cargo density and could not be proven via preview_recipe.`
+              : bestKnownVol > 0
+                ? `Insufficient non-fuel qualifying volume for "${inputName}" (need ${requiredM3} m3, have ${bestKnownVol} m3).`
+                : `No non-fuel qualifying cargo stack satisfies volume input "${inputName}" (need ${requiredM3} m3).`;
+          addBlocker({
+            kind: "unknown_input_shape",
+            recipe: recipe.name,
+            item: inputName,
+            message: `${recipe.name} (${inputName}): ${reason}`,
+          });
+          addToShoppingList(
+            inputName,
+            null,
+            round3(Math.max(0, requiredM3 - bestKnownVol)),
+            "m3",
+            bestKnownVol,
+            reason,
+          );
+          stepInputs.push({
+            name: inputName,
+            type_id: null,
+            qualifying_types: volQualifyingTypes,
+            per_run_m3: perRunM3,
+            required: requiredM3,
+            from_cargo: bestKnownVol,
+            produced: 0,
+            to_gather: round3(Math.max(0, requiredM3 - bestKnownVol)),
+            unit: "m3",
+            note: reason,
+          });
+          continue;
+        }
+
+        // Volume input with type_id: null and no qualifying_types
         allInputsFromCargo = false;
         const reason =
           "Volume-based input (per_run_m3) is density-dependent and cannot be resolved automatically from non-fuel cargo.";
@@ -751,17 +1004,11 @@ export async function buildCraftPlan(
           item: inputName,
           message: `${recipe.name} (${inputName}): ${reason}`,
         });
-        addToShoppingList(
-          inputName,
-          inputTypeId,
-          requiredM3,
-          "m3",
-          holding && holding.has_volume ? holding.initial_quantity : 0,
-          reason,
-        );
+        addToShoppingList(inputName, null, requiredM3, "m3", 0, reason);
         stepInputs.push({
           name: inputName,
-          type_id: inputTypeId,
+          type_id: null,
+          per_run_m3: perRunM3,
           required: requiredM3,
           from_cargo: 0,
           produced: 0,

@@ -262,6 +262,7 @@ See [examples/](./examples/) for copilot prompt recipes, ready-to-install plugin
 - [Example Plugins Pack (`examples/plugins/`)](./examples/plugins/README.md) — Three conformance-safe local plugins (`fuel-margin`, `objective-reminder`, `cargo-value`) ready for `~/.muaddib/plugins/`.
 - [Standalone Discord Bridge (`examples/discord-bridge/`)](./examples/discord-bridge/README.md) — Separate `package.json` (`discord.js` kept out of core) posting `watch` alerts and daily briefings to `DISCORD_WEBHOOK_URL`.
 - [Offline Web Dashboard (`examples/dashboard/`)](./examples/dashboard/README.md) — Single static HTML file ([index.html](./examples/dashboard/index.html)), zero build step, zero network requests, reading `~/.muaddib/journal.jsonl` via file picker or drag-drop with inline SVG charts.
+- [Muad'Dib Console (`examples/console/`)](./examples/console/README.md) — Localhost-only (`127.0.0.1`) dark industrial conversational web UI with stdio MCP bridging, 15s live telemetry (`get_status` + `risk_forecast`), streaming `watch` alerts, Gemini function calling (`GEMINI_API_KEY` server-side only), and explicit Confirm/Cancel action dry-run cards (no auto-execute path; `--mock` offline demo supported).
 
 ## Development & `--mock` Mode
 

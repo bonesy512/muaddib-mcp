@@ -6,6 +6,7 @@ import {
   type DownstreamCaller,
   type DownstreamDispatchMode,
   detectDispatchModeFromToolNames,
+  isPipeClosedError,
   mapDownstreamError,
   resolveGhostProtocolPath,
 } from "./downstream.js";
@@ -179,6 +180,8 @@ export interface ActionDownstreamClientOptions {
   env?: Record<string, string>;
   /** Optional transport override (e.g. InMemoryTransport in tests). */
   transport?: Transport;
+  /** Optional transport factory used on initial connect and safe pre-dispatch reconnect (tests). */
+  transportFactory?: () => Transport;
 }
 
 function extractTextFromResult(
@@ -211,12 +214,14 @@ export class ActionDownstreamClient implements ActionCaller {
   private readonly args: string[];
   private readonly env?: Record<string, string>;
   private readonly injectedTransport?: Transport;
+  private readonly transportFactory?: () => Transport;
 
   private client: Client | null = null;
   private transport: Transport | null = null;
   private connected = false;
   private dispatchMode: DownstreamDispatchMode | null = null;
   private terminalError: BridgeError | null = null;
+  private callQueue: Promise<void> = Promise.resolve();
 
   constructor(options: ActionDownstreamClientOptions = {}) {
     this.command = resolveGhostProtocolPath(options.command);
@@ -225,6 +230,7 @@ export class ActionDownstreamClient implements ActionCaller {
       : buildActionGhostProtocolArgs(options.program, options.env ?? process.env);
     this.env = options.env;
     this.injectedTransport = options.transport;
+    this.transportFactory = options.transportFactory;
   }
 
   getSpawnArgs(): readonly string[] {
@@ -233,6 +239,16 @@ export class ActionDownstreamClient implements ActionCaller {
 
   getDispatchMode(): DownstreamDispatchMode | null {
     return this.dispatchMode;
+  }
+
+  /** Serializes all action RPCs FIFO on this client so calls cannot interleave. */
+  private enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.callQueue.then(fn, fn);
+    this.callQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   private assertOpen(): void {
@@ -251,18 +267,50 @@ export class ActionDownstreamClient implements ActionCaller {
     }
   }
 
-  async connect(): Promise<void> {
+  private async closeTransportOnly(): Promise<void> {
+    this.connected = false;
+    this.dispatchMode = null;
+    const client = this.client;
+    const transport = this.transport;
+    this.client = null;
+    this.transport = null;
+    if (client) {
+      try {
+        await client.close();
+      } catch {
+        // Ignore close errors.
+      }
+    }
+    if (transport) {
+      try {
+        await transport.close();
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+
+  /** Clears stale non-kill-switch latch & transport state before a single pipe reconnect. */
+  private async resetForPipeReconnect(): Promise<void> {
+    if (this.terminalError && this.terminalError.code !== "api_disabled") {
+      this.terminalError = null;
+    }
+    await this.closeTransportOnly();
+  }
+
+  private async connectInternal(): Promise<void> {
     this.assertOpen();
     if (this.connected && this.client) return;
 
-    const transport =
-      this.injectedTransport ??
-      new StdioClientTransport({
-        command: this.command,
-        args: this.args,
-        env: this.env,
-        stderr: "pipe",
-      });
+    const transport = this.transportFactory
+      ? this.transportFactory()
+      : (this.injectedTransport ??
+        new StdioClientTransport({
+          command: this.command,
+          args: this.args,
+          env: this.env,
+          stderr: "pipe",
+        }));
 
     const client = new Client({
       name: "muaddib-actions",
@@ -270,8 +318,10 @@ export class ActionDownstreamClient implements ActionCaller {
     });
 
     transport.onclose = () => {
-      this.connected = false;
-      this.dispatchMode = null;
+      if (this.transport === transport) {
+        this.connected = false;
+        this.dispatchMode = null;
+      }
     };
 
     try {
@@ -317,18 +367,20 @@ export class ActionDownstreamClient implements ActionCaller {
     }
   }
 
-  private async invokeRaw<T>(
+  async connect(): Promise<void> {
+    return this.enqueue(() => this.connectInternal());
+  }
+
+  private async dispatchOnce<T>(
     name: string,
     args: Record<string, unknown>,
+    isMutating: boolean,
   ): Promise<T> {
-    this.assertOpen();
-    if (!this.connected || !this.client) {
-      await this.connect();
-    }
     if (!this.connected || !this.client) {
       throw new BridgeError(
         "not_connected",
         "Action downstream client (muaddib-actions) is not connected.",
+        { dispatched: false },
       );
     }
 
@@ -341,6 +393,14 @@ export class ActionDownstreamClient implements ActionCaller {
       result = await this.client.callTool(callPayload);
     } catch (e) {
       const mapped = mapDownstreamError(e, `Action call "${name}" failed`);
+      if (isMutating && isPipeClosedError(e)) {
+        await this.resetForPipeReconnect();
+        throw new BridgeError(
+          "not_connected",
+          `Downstream pipe closed after "${name}" was dispatched — outcome is unknown; refusing to retry to prevent double-execution. (${mapped.message})`,
+          { dispatched: true, outcomeUnknown: true },
+        );
+      }
       this.maybeLatch(mapped);
       throw mapped;
     }
@@ -349,6 +409,14 @@ export class ActionDownstreamClient implements ActionCaller {
     if ("isError" in result && result.isError) {
       const raw = text ?? JSON.stringify(result);
       const mapped = mapDownstreamError(raw, `Action tool "${name}" refused`);
+      if (isMutating && isPipeClosedError(raw)) {
+        await this.resetForPipeReconnect();
+        throw new BridgeError(
+          "not_connected",
+          `Downstream pipe closed after "${name}" was dispatched — outcome is unknown; refusing to retry to prevent double-execution. (${mapped.message})`,
+          { dispatched: true, outcomeUnknown: true },
+        );
+      }
       this.maybeLatch(mapped);
       throw mapped;
     }
@@ -374,12 +442,62 @@ export class ActionDownstreamClient implements ActionCaller {
     );
   }
 
+  private async invokeRaw<T>(
+    name: string,
+    args: Record<string, unknown>,
+    options: { isMutating: boolean },
+  ): Promise<T> {
+    return this.enqueue(async () => {
+      this.assertOpen();
+      const canReconnect = Boolean(this.transportFactory || !this.injectedTransport);
+
+      // Ensure connected BEFORE dispatching: if pipe drops before dispatch, safe to reconnect once.
+      if (!this.connected || !this.client) {
+        try {
+          await this.connectInternal();
+        } catch (e) {
+          if (
+            isPipeClosedError(e) &&
+            canReconnect &&
+            this.terminalError?.code !== "api_disabled"
+          ) {
+            await this.resetForPipeReconnect();
+            await this.connectInternal();
+          } else {
+            throw e;
+          }
+        }
+      }
+
+      if (!options.isMutating) {
+        // Read-only probe: safe to reconnect once and retry once on pipe closed.
+        try {
+          return await this.dispatchOnce<T>(name, args, false);
+        } catch (e) {
+          if (
+            isPipeClosedError(e) &&
+            canReconnect &&
+            this.terminalError?.code !== "api_disabled"
+          ) {
+            await this.resetForPipeReconnect();
+            await this.connectInternal();
+            return await this.dispatchOnce<T>(name, args, false);
+          }
+          throw e;
+        }
+      }
+
+      // Mutating action: NEVER retry after dispatch — outcomeUnknown is reported instead.
+      return await this.dispatchOnce<T>(name, args, true);
+    });
+  }
+
   async callActionTool<T = unknown>(
     name: string,
     args: Record<string, unknown> = {},
   ): Promise<T> {
     assertAllowedActionTool(name);
-    return this.invokeRaw<T>(name, args);
+    return this.invokeRaw<T>(name, args, { isMutating: true });
   }
 
   async probeActionPairing<T = unknown>(
@@ -392,30 +510,11 @@ export class ActionDownstreamClient implements ActionCaller {
         `Probe tool "${readTool}" is not allowed on action pairing probe.`,
       );
     }
-    return this.invokeRaw<T>(readTool, args);
+    return this.invokeRaw<T>(readTool, args, { isMutating: false });
   }
 
   async close(): Promise<void> {
-    this.connected = false;
-    this.dispatchMode = null;
-    const client = this.client;
-    const transport = this.transport;
-    this.client = null;
-    this.transport = null;
-    if (client) {
-      try {
-        await client.close();
-      } catch {
-        // Ignore close errors.
-      }
-    }
-    if (transport) {
-      try {
-        await transport.close();
-      } catch {
-        // Ignore close errors.
-      }
-    }
+    await this.closeTransportOnly();
   }
 }
 

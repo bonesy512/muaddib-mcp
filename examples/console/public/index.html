@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Muad'Dib Console — Local EVE Frontier Navigator</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">M</div>
+      <div>
+        <h1>MUAD'DIB CONSOLE</h1>
+        <p class="tagline">It sees. It warns. It never flies your ship. · Localhost only</p>
+      </div>
+    </div>
+
+    <div class="status-pills" id="status-pills">
+      <span class="pill pill-muted" id="pill-connection">CONNECTING</span>
+      <span class="pill pill-muted" id="pill-dispatch">DISPATCH: --</span>
+      <span class="pill pill-teal" id="pill-actions">ACTIONS: OFF (READ-ONLY)</span>
+      <span class="pill pill-muted" id="pill-gemini">GEMINI: --</span>
+      <span class="pill pill-muted" id="pill-journal">JOURNAL: OFF</span>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- LEFT: Conversational Navigator + Tool Cards + Confirm Cards + Watch Alerts -->
+    <section class="chat-pane" aria-label="Navigator conversation">
+      <div class="pane-header">
+        <span class="pane-title">NAVIGATOR COMMS</span>
+        <div class="pane-actions">
+          <span class="meta-text" id="tools-meta">0 tools</span>
+          <button type="button" class="btn btn-ghost" id="btn-reset">Clear chat</button>
+        </div>
+      </div>
+
+      <div class="chat-stream" id="chat-stream" role="log" aria-live="polite" tabindex="0">
+        <div class="sys-intro">
+          <strong>Muad'Dib Local Console ready.</strong>
+          Every ship read runs locally over stdio against your Ghost Protocol pairing.
+          When <code>MUADDIB_ACTIONS=1</code> is enabled, all action tools preview dry-run first and require an explicit click on <strong>Confirm</strong>.
+        </div>
+      </div>
+
+      <button type="button" class="btn btn-amber jump-latest hidden" id="btn-jump-latest">Jump to latest ↓</button>
+
+      <div class="quick-prompts" id="quick-prompts">
+        <button type="button" class="chip" data-prompt="Give me a morning briefing">Morning briefing</button>
+        <button type="button" class="chip" data-prompt="What is my current risk forecast?">Risk forecast</button>
+        <button type="button" class="chip" data-prompt="Am I safe to log off for 8 hours?">Safe to log off?</button>
+        <button type="button" class="chip" data-prompt="What schemas are craftable or near-miss?">Craftable schemas</button>
+        <button type="button" class="chip chip-action hidden" id="chip-seq" data-prompt="Process Bloom, when complete craft Optic">Sequential craft flow</button>
+      </div>
+
+      <form class="composer" id="chat-form">
+        <textarea
+          id="chat-input"
+          rows="2"
+          placeholder="Ask Muad'Dib (e.g., 'Morning briefing', 'Can I make one more run?', or with actions on: 'Process Bloom, when complete craft Optic')..."
+          required
+        ></textarea>
+        <button type="submit" class="btn btn-amber" id="btn-send">Send</button>
+      </form>
+    </section>
+
+    <!-- RIGHT: Live Telemetry Sidebar (15s poll of get_status + risk_forecast) -->
+    <aside class="telemetry-pane" aria-label="Live ship telemetry">
+      <div class="pane-header">
+        <span class="pane-title">LIVE TELEMETRY</span>
+        <div class="pane-actions">
+          <span class="meta-text" id="telemetry-updated">Polling 15s</span>
+          <button type="button" class="btn btn-ghost" id="btn-refresh">Refresh</button>
+        </div>
+      </div>
+
+      <div class="telemetry-scroll">
+        <div class="card risk-card" id="risk-card">
+          <div class="card-row">
+            <span class="label">SESSION RISK BAND</span>
+            <span class="risk-badge risk-low" id="risk-band">--</span>
+          </div>
+          <div class="risk-score-row">
+            <span class="risk-score" id="risk-score">--</span>
+            <span class="risk-max">/ 100</span>
+            <span class="meta-text" id="risk-confidence"></span>
+          </div>
+          <p class="risk-headline" id="risk-headline">Waiting for telemetry snapshot...</p>
+          <p class="risk-missing hidden" id="risk-missing"></p>
+        </div>
+
+        <div class="gauge-grid">
+          <div class="card gauge-card">
+            <div class="card-row">
+              <span class="label">HULL INTEGRITY</span>
+              <span class="mono-val" id="val-hull">--</span>
+            </div>
+            <div class="bar"><div class="bar-fill fill-teal" id="bar-hull" style="width: 0%"></div></div>
+          </div>
+
+          <div class="card gauge-card">
+            <div class="card-row">
+              <span class="label">FUEL RUNWAY [EST]</span>
+              <span class="mono-val" id="val-fuel">--</span>
+            </div>
+            <div class="bar"><div class="bar-fill fill-amber" id="bar-fuel" style="width: 0%"></div></div>
+          </div>
+
+          <div class="card gauge-card">
+            <div class="card-row">
+              <span class="label">THERMAL / HEAT</span>
+              <span class="mono-val" id="val-heat">--</span>
+            </div>
+            <div class="bar"><div class="bar-fill fill-teal" id="bar-heat" style="width: 0%"></div></div>
+          </div>
+
+          <div class="card gauge-card">
+            <div class="card-row">
+              <span class="label">CARGO HOLD</span>
+              <span class="mono-val" id="val-cargo">--</span>
+            </div>
+            <div class="bar"><div class="bar-fill fill-blue" id="bar-cargo" style="width: 0%"></div></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-row">
+            <span class="label">ACTIVE ALERTS</span>
+            <span class="meta-text" id="alerts-count">0</span>
+          </div>
+          <ul class="compact-list" id="alerts-list">
+            <li class="muted">No active alerts.</li>
+          </ul>
+        </div>
+
+        <div class="card">
+          <div class="card-row">
+            <span class="label">TOP OBJECTIVES</span>
+            <span class="meta-text" id="obj-count">0</span>
+          </div>
+          <ul class="compact-list" id="objectives-list">
+            <li class="muted">No objectives loaded.</li>
+          </ul>
+        </div>
+
+        <div class="card">
+          <div class="card-row">
+            <span class="label">NEAR-MISS SCHEMAS</span>
+            <span class="meta-text" id="schemas-count">0</span>
+          </div>
+          <ul class="compact-list" id="schemas-list">
+            <li class="muted">None detected.</li>
+          </ul>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <script src="/app.js" type="module"></script>
+</body>
+</html>

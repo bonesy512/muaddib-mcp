@@ -89,13 +89,18 @@ export type BridgeErrorCode = (typeof BRIDGE_ERROR_CODES)[number];
 
 export class BridgeError extends Error {
   public readonly retryable = false as const;
+  public readonly dispatched?: boolean;
+  public readonly outcomeUnknown?: boolean;
 
   constructor(
     public code: BridgeErrorCode,
     message: string,
+    meta?: { dispatched?: boolean; outcomeUnknown?: boolean },
   ) {
     super(message);
     this.name = "BridgeError";
+    if (meta?.dispatched !== undefined) this.dispatched = meta.dispatched;
+    if (meta?.outcomeUnknown !== undefined) this.outcomeUnknown = meta.outcomeUnknown;
   }
 }
 
@@ -177,6 +182,8 @@ export interface DownstreamClientOptions {
   env?: Record<string, string>;
   /** Optional transport override (e.g. InMemoryTransport in tests). */
   transport?: Transport;
+  /** Optional transport factory used on initial connect and single pipe reconnect (tests). */
+  transportFactory?: () => Transport;
 }
 
 interface ExtractedError {
@@ -315,7 +322,7 @@ function classifyErrorCode(tokens: string[], message: string): BridgeErrorCode {
         "econnreset",
       ].includes(t),
     ) ||
-    /\b(not_connected|no_client|pipe_error|disconnected|no_character|not_in_game|connection closed|not connected|transport closed|enoent|epipe|spawn)\b/.test(
+    /\b(not_connected|no_client|pipe_error|pipe to the client failed|broken pipe|disconnected|no_character|not_in_game|connection closed|not connected|transport closed|enoent|epipe|spawn)\b/.test(
       haystack,
     )
   ) {
@@ -325,6 +332,36 @@ function classifyErrorCode(tokens: string[], message: string): BridgeErrorCode {
   // Everything else (no_ship, ship_not_loaded, protocol_mismatch, unknown_*,
   // game_error, refused, removed, malformed response) maps to capability_unavailable.
   return "capability_unavailable";
+}
+
+/**
+ * Returns true when an error indicates a broken/closed downstream pipe or
+ * dropped MCP transport (e.g. `"pipe to the client failed"`), and NEVER for
+ * kill-switch (`api_disabled`) or pairing/permission refusals.
+ */
+export function isPipeClosedError(error: unknown): boolean {
+  if (error instanceof BridgeError) {
+    if (error.code === "api_disabled" || error.code === "permission_denied") {
+      return false;
+    }
+  }
+  const { tokens, message } = extractErrorDetails(error);
+  const haystack = `${tokens.join(" ")} ${message.toLowerCase()}`;
+  if (
+    /\b(api_disabled|kill[_ -]?switch|permission_denied|scope_denied|not_paired|revoked)\b/.test(
+      haystack,
+    )
+  ) {
+    return false;
+  }
+  return (
+    tokens.some((t) =>
+      ["pipe_error", "epipe", "econnreset", "disconnected"].includes(t),
+    ) ||
+    /pipe to the client failed|pipe_error|broken pipe|connection closed|transport closed|\bepipe\b|\beconnreset\b|\bdisconnected\b|\bnot connected\b/.test(
+      haystack,
+    )
+  );
 }
 
 export function mapDownstreamError(error: unknown, context?: string): BridgeError {
@@ -363,6 +400,7 @@ export class DownstreamClient implements DownstreamCaller {
   private readonly args: string[];
   private readonly env?: Record<string, string>;
   private readonly injectedTransport?: Transport;
+  private readonly transportFactory?: () => Transport;
 
   private client: Client | null = null;
   private transport: Transport | null = null;
@@ -370,6 +408,7 @@ export class DownstreamClient implements DownstreamCaller {
   private dispatchMode: DownstreamDispatchMode | null = null;
   private sessionDeniedMessage: string | null = null;
   private apiDisabledMessage: string | null = null;
+  private callQueue: Promise<void> = Promise.resolve();
 
   constructor(options: DownstreamClientOptions = {}) {
     this.command = resolveGhostProtocolPath(options.command);
@@ -378,6 +417,7 @@ export class DownstreamClient implements DownstreamCaller {
       : buildGhostProtocolArgs(options.program, options.env ?? process.env);
     this.env = options.env;
     this.injectedTransport = options.transport;
+    this.transportFactory = options.transportFactory;
   }
 
   getSpawnArgs(): readonly string[] {
@@ -388,12 +428,51 @@ export class DownstreamClient implements DownstreamCaller {
     return this.dispatchMode;
   }
 
+  /** Serializes all downstream RPCs FIFO on this client so polls cannot interleave. */
+  private enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.callQueue.then(fn, fn);
+    this.callQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
   private assertSessionOpen(): void {
     if (this.apiDisabledMessage !== null) {
       throw new BridgeError("api_disabled", this.apiDisabledMessage);
     }
     if (this.sessionDeniedMessage !== null) {
       throw new BridgeError("permission_denied", this.sessionDeniedMessage);
+    }
+  }
+
+  /** Clears stale transport state and non-kill-switch latch before a single pipe reconnect. */
+  private async resetForPipeReconnect(): Promise<void> {
+    this.sessionDeniedMessage = null;
+    await this.closeTransportOnly();
+  }
+
+  private async closeTransportOnly(): Promise<void> {
+    this.connected = false;
+    this.dispatchMode = null;
+    const client = this.client;
+    const transport = this.transport;
+    this.client = null;
+    this.transport = null;
+    if (client) {
+      try {
+        await client.close();
+      } catch {
+        // Ignore close errors during reconnect/shutdown.
+      }
+    }
+    if (transport) {
+      try {
+        await transport.close();
+      } catch {
+        // Ignore close errors during reconnect/shutdown.
+      }
     }
   }
 
@@ -419,20 +498,46 @@ export class DownstreamClient implements DownstreamCaller {
     }
   }
 
-  async connect(): Promise<void> {
+  private async fetchToolsRaw(client: Client): Promise<DownstreamMcpTool[]> {
+    const out: DownstreamMcpTool[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < 50; page++) {
+      const res = await client.listTools(cursor ? { cursor } : undefined);
+      const tools = Array.isArray(res.tools) ? res.tools : [];
+      for (const t of tools) {
+        if (typeof t?.name === "string" && t.name.length > 0) {
+          out.push({
+            name: t.name,
+            ...(typeof t.description === "string"
+              ? { description: t.description }
+              : {}),
+            ...(t.inputSchema && typeof t.inputSchema === "object"
+              ? { inputSchema: t.inputSchema as Record<string, unknown> }
+              : {}),
+          });
+        }
+      }
+      if (!res.nextCursor) break;
+      cursor = res.nextCursor;
+    }
+    return out;
+  }
+
+  private async connectInternal(): Promise<void> {
     this.assertSessionOpen();
     if (this.connected && this.client) {
       return;
     }
 
-    const transport =
-      this.injectedTransport ??
-      new StdioClientTransport({
-        command: this.command,
-        args: this.args,
-        env: this.env,
-        stderr: "pipe",
-      });
+    const transport = this.transportFactory
+      ? this.transportFactory()
+      : (this.injectedTransport ??
+        new StdioClientTransport({
+          command: this.command,
+          args: this.args,
+          env: this.env,
+          stderr: "pipe",
+        }));
 
     const client = new Client({
       name: "muaddib",
@@ -440,8 +545,10 @@ export class DownstreamClient implements DownstreamCaller {
     });
 
     transport.onclose = () => {
-      this.connected = false;
-      this.dispatchMode = null;
+      if (this.transport === transport) {
+        this.connected = false;
+        this.dispatchMode = null;
+      }
     };
 
     try {
@@ -450,7 +557,7 @@ export class DownstreamClient implements DownstreamCaller {
       this.transport = transport;
       this.connected = true;
       try {
-        const listed = await this.listTools();
+        const listed = await this.fetchToolsRaw(client);
         this.dispatchMode = detectDispatchModeFromToolNames(
           listed.map((t) => t.name),
         );
@@ -474,14 +581,15 @@ export class DownstreamClient implements DownstreamCaller {
     }
   }
 
-  async callTool<T = unknown>(
-    name: string,
-    args: Record<string, unknown> = {},
-  ): Promise<T> {
-    // Enforce the read-only trust boundary BEFORE touching any transport or dispatch mode.
-    assertAllowedDownstreamTool(name);
-    this.assertSessionOpen();
+  async connect(): Promise<void> {
+    return this.enqueue(() => this.connectInternal());
+  }
 
+  private async executeReadToolOnce<T>(
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<T> {
+    this.assertSessionOpen();
     if (!this.connected || !this.client) {
       throw new BridgeError(
         "not_connected",
@@ -544,69 +652,77 @@ export class DownstreamClient implements DownstreamCaller {
     );
   }
 
+  async callTool<T = unknown>(
+    name: string,
+    args: Record<string, unknown> = {},
+  ): Promise<T> {
+    // Enforce the read-only trust boundary BEFORE touching queue or transport.
+    assertAllowedDownstreamTool(name);
+
+    return this.enqueue(async () => {
+      try {
+        if (!this.connected || !this.client) {
+          if (this.apiDisabledMessage === null && this.sessionDeniedMessage === null && this.transportFactory) {
+            await this.connectInternal();
+          }
+        }
+        return await this.executeReadToolOnce<T>(name, args);
+      } catch (e) {
+        // On broken/closed pipe ("pipe to the client failed"), clear session latch,
+        // reconnect once, and retry this read-only call once.
+        if (isPipeClosedError(e) && this.apiDisabledMessage === null) {
+          const canReconnect = Boolean(this.transportFactory || !this.injectedTransport);
+          if (canReconnect) {
+            await this.resetForPipeReconnect();
+            await this.connectInternal();
+            return await this.executeReadToolOnce<T>(name, args);
+          }
+        }
+        throw e;
+      }
+    });
+  }
+
   /**
    * Read-only MCP `tools/list` metadata discovery (handles pagination).
    * Never executes any game command or mutating operation.
    */
   async listTools(): Promise<DownstreamMcpTool[]> {
-    this.assertSessionOpen();
-    if (!this.connected || !this.client) {
-      throw new BridgeError(
-        "not_connected",
-        "Downstream Ghost Protocol client is not connected.",
-      );
-    }
+    return this.enqueue(async () => {
+      const attempt = async () => {
+        this.assertSessionOpen();
+        if (!this.connected || !this.client) {
+          throw new BridgeError(
+            "not_connected",
+            "Downstream Ghost Protocol client is not connected.",
+          );
+        }
+        try {
+          return await this.fetchToolsRaw(this.client);
+        } catch (e) {
+          const mapped = mapDownstreamError(e, "Downstream listTools failed");
+          this.recordTerminalError(mapped, extractErrorDetails(e));
+          throw mapped;
+        }
+      };
 
-    const out: DownstreamMcpTool[] = [];
-    let cursor: string | undefined;
-    try {
-      for (let page = 0; page < 50; page++) {
-        const res = await this.client.listTools(cursor ? { cursor } : undefined);
-        const tools = Array.isArray(res.tools) ? res.tools : [];
-        for (const t of tools) {
-          if (typeof t?.name === "string" && t.name.length > 0) {
-            out.push({
-              name: t.name,
-              ...(typeof t.description === "string"
-                ? { description: t.description }
-                : {}),
-              ...(t.inputSchema && typeof t.inputSchema === "object"
-                ? { inputSchema: t.inputSchema as Record<string, unknown> }
-                : {}),
-            });
+      try {
+        return await attempt();
+      } catch (e) {
+        if (isPipeClosedError(e) && this.apiDisabledMessage === null) {
+          const canReconnect = Boolean(this.transportFactory || !this.injectedTransport);
+          if (canReconnect) {
+            await this.resetForPipeReconnect();
+            await this.connectInternal();
+            return await attempt();
           }
         }
-        if (!res.nextCursor) break;
-        cursor = res.nextCursor;
+        throw e;
       }
-      return out;
-    } catch (e) {
-      const mapped = mapDownstreamError(e, "Downstream listTools failed");
-      this.recordTerminalError(mapped, extractErrorDetails(e));
-      throw mapped;
-    }
+    });
   }
 
   async close(): Promise<void> {
-    this.connected = false;
-    this.dispatchMode = null;
-    const client = this.client;
-    const transport = this.transport;
-    this.client = null;
-    this.transport = null;
-    if (client) {
-      try {
-        await client.close();
-      } catch {
-        // Ignore close errors during shutdown.
-      }
-    }
-    if (transport) {
-      try {
-        await transport.close();
-      } catch {
-        // Ignore close errors during shutdown.
-      }
-    }
+    await this.closeTransportOnly();
   }
 }

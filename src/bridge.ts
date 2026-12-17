@@ -4,9 +4,14 @@ import {
   DownstreamClient,
   type DownstreamCaller,
   assertAllowedDownstreamTool,
+  isPipeClosedError,
   mapDownstreamError,
 } from "./downstream.js";
-import { buildCraftPlan, type PlannerCatalog } from "./planner.js";
+import {
+  buildCraftPlan,
+  resolveCargoStackVolumeM3,
+  type PlannerCatalog,
+} from "./planner.js";
 
 export { BridgeError, type BridgeErrorCode };
 
@@ -620,7 +625,11 @@ export class GhostProtocolBridge implements Bridge {
   ): Promise<T> {
     assertAllowedDownstreamTool(name);
     if (this.terminalError) {
-      throw this.terminalError;
+      if (isPipeClosedError(this.terminalError)) {
+        this.terminalError = null;
+      } else {
+        throw this.terminalError;
+      }
     }
     if (!this.connected) {
       throw new BridgeError(
@@ -635,6 +644,15 @@ export class GhostProtocolBridge implements Bridge {
       if (mapped.code === "api_disabled") {
         this.terminalError = mapped;
         this.connected = false;
+        throw mapped;
+      }
+      // If a custom/non-DownstreamClient caller dropped the pipe, clear latch,
+      // reconnect once, and retry this read-only call once.
+      if (isPipeClosedError(e) && !(this.downstream instanceof DownstreamClient)) {
+        this.connected = false;
+        await this.downstream.close?.();
+        await this.connect();
+        return await this.downstream.callTool<T>(name, args);
       }
       throw mapped;
     }
@@ -950,8 +968,9 @@ export class GhostProtocolBridge implements Bridge {
     for (const item of cargoRes.items ?? []) {
       if (item.is_fuel === true) continue;
       const qty = typeof item.quantity === "number" ? item.quantity : 0;
-      const vol = typeof item.volume === "number" ? item.volume : 0;
-      const hasVol = typeof item.volume === "number";
+      const resolvedVol = resolveCargoStackVolumeM3(item);
+      const vol = resolvedVol ?? 0;
+      const hasVol = resolvedVol !== null;
 
       if (typeof item.type_id === "number") {
         const existing = nonFuelByTypeId.get(item.type_id);
@@ -1213,8 +1232,8 @@ export class GhostProtocolBridge implements Bridge {
             });
           };
 
-          // Volume-based inputs (per_run_m3): density-dependent; treat as missing with reason
-          // unless a concrete typed non-fuel holding satisfies the exact m3 volume.
+          // Volume-based inputs (per_run_m3): resolve from non-fuel cargo volume/density
+          // for exact type_id or qualifying_types; otherwise treat as missing with reason.
           if (perRunM3 !== null) {
             if (inputTypeId !== null) {
               const holding = nonFuelByTypeId.get(inputTypeId);
@@ -1227,6 +1246,40 @@ export class GhostProtocolBridge implements Bridge {
                 holding && holding.has_volume ? holding.volume_m3 : 0,
                 "m3",
                 "Volume-based input (per_run_m3) is density-dependent and not satisfied by non-fuel cargo.",
+              );
+              continue;
+            }
+            const volQTypes = Array.isArray(rawInput.qualifying_types)
+              ? rawInput.qualifying_types.filter(
+                  (qt): qt is DownstreamQualifyingType =>
+                    Boolean(qt) &&
+                    typeof qt.type_id === "number" &&
+                    typeof qt.type_name === "string",
+                )
+              : [];
+            if (volQTypes.length > 0) {
+              const sufficient = volQTypes
+                .map((qt) => nonFuelByTypeId.get(qt.type_id))
+                .filter(
+                  (h): h is NonNullable<typeof h> =>
+                    Boolean(h && h.has_volume && h.volume_m3 >= perRunM3),
+                )
+                .sort((a, b) => a.volume_m3 - b.volume_m3);
+              if (sufficient.length > 0) {
+                for (const id of sufficient[0].item_ids) matchedItemIdSet.add(id);
+                continue;
+              }
+              const bestVol = volQTypes
+                .map((qt) => nonFuelByTypeId.get(qt.type_id))
+                .filter((h): h is NonNullable<typeof h> => Boolean(h && h.has_volume))
+                .reduce((best, h) => Math.max(best, h.volume_m3), 0);
+              recordMissing(
+                perRunM3,
+                bestVol,
+                "m3",
+                bestVol > 0
+                  ? `No non-fuel qualifying material meets ${perRunM3} m3 (best: ${bestVol} m3).`
+                  : "Volume-based trait input (per_run_m3) cannot be resolved without density-matched material.",
               );
               continue;
             }

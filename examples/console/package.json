@@ -1,0 +1,15 @@
+{
+  "name": "muaddib-console",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Localhost-only conversational dark industrial web console for Muad'Dib (muaddib-mcp) using Node builtins, stdio MCP subprocess bridging, SSE, and Gemini function calling.",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "mock": "node server.mjs --mock",
+    "test": "node --test console.test.mjs"
+  }
+}

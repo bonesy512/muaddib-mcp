@@ -3,7 +3,9 @@ import {
   resolveFuelReserveMinutes,
 } from "./actions-downstream.js";
 import { BridgeError, type Bridge, stripForbiddenFields } from "./bridge.js";
+import { isPipeClosedError } from "./downstream.js";
 import type { CraftPlan } from "./planner.js";
+import { resolveCargoStackVolumeM3 } from "./planner.js";
 import { ALERT_THRESHOLDS } from "./status.js";
 
 export type SafetyStopCode =
@@ -286,14 +288,36 @@ interface RawIndustryResponse {
   modules?: RawIndustryModule[];
 }
 
-interface RawCargoItem {
+export interface RawCargoItem {
   item_id: number | string;
   type_id?: number;
   type_name: string;
   quantity: number;
   unit?: string;
+  volume?: number;
+  volume_m3?: number;
+  unit_volume?: number;
+  volume_per_unit?: number;
+  density?: number;
+  density_kg_per_m3?: number;
   is_fuel?: boolean;
 }
+
+export type StepItemSelectionResult =
+  | {
+      ok: true;
+      itemIds: Array<number | string>;
+      /**
+       * True when one or more volume-based trait inputs had non-fuel qualifying
+       * stacks whose cargo volume/density was absent; caller MUST validate via
+       * `preview_recipe` before calling `start_job` and refuse if unprovable.
+       */
+      needsPreviewValidation?: boolean;
+      unverifiedVolumeInputs?: string[];
+      /** Alternative non-fuel item_id sets to try with `preview_recipe` when density is unknown. */
+      previewCandidateSets?: Array<Array<number | string>>;
+    }
+  | { ok: false; reason: string };
 
 interface RawCargoResponse {
   items?: RawCargoItem[];
@@ -362,23 +386,36 @@ function isJobFailed(job: Record<string, unknown> | null | undefined): string | 
  *
  * - Exact `type_id` (non-null) path: matches stacks with that `type_id`,
  *   selecting largest stacks first (unchanged).
- * - Trait-based (`type_id === null` with `qualifying_types`): matches non-fuel
- *   stacks whose `type_id` is in `qualifying_types`, preferring the smallest
- *   single sufficient stack first, then the smallest sufficient same-`type_id`
- *   stack group if no single stack covers `required`. Refuses safely when no
- *   qualifying non-fuel stack exists or total quantity is short.
+ * - Trait-based kg/count (`type_id === null` with `qualifying_types`): matches
+ *   non-fuel stacks whose `type_id` is in `qualifying_types`, preferring the
+ *   smallest single sufficient stack first, then the smallest sufficient
+ *   same-`type_id` stack group (unchanged).
+ * - Trait-based volume (`per_run_m3` / `unit === "m3"` with `qualifying_types`):
+ *   computes stack volume in m³ from cargo `volume` / `unit_volume` / `density`
+ *   on non-fuel qualifying stacks, picking smallest sufficient stack(s) first.
+ *   Refuses immediately when known volume is short; if density/volume is omitted
+ *   on qualifying non-fuel stacks, marks `needsPreviewValidation: true` so the
+ *   executor validates via `preview_recipe` before `start_job` and refuses if
+ *   volume cannot be proven.
  */
 export function selectNonFuelItemIdsForStep(
   cargoItems: RawCargoItem[],
   stepInputs: CraftPlan["steps"][number]["inputs"],
-): { ok: true; itemIds: Array<number | string> } | { ok: false; reason: string } {
+): StepItemSelectionResult {
   const nonFuel = cargoItems.filter((item) => item.is_fuel !== true);
   const selectedIds: Array<number | string> = [];
   const seenIds = new Set<string>();
   const remainingByItemId = new Map<string, number>();
+  const remainingVolByItemId = new Map<string, number | null>();
   for (const item of nonFuel) {
-    remainingByItemId.set(String(item.item_id), finiteNum(item.quantity) ?? 0);
+    const key = String(item.item_id);
+    remainingByItemId.set(key, finiteNum(item.quantity) ?? 0);
+    remainingVolByItemId.set(key, resolveCargoStackVolumeM3(item));
   }
+
+  let needsPreviewValidation = false;
+  const unverifiedVolumeInputs: string[] = [];
+  const previewExtraGroups: Array<Array<Array<number | string>>> = [];
 
   for (const input of stepInputs) {
     const req = input.required;
@@ -395,6 +432,177 @@ export function selectNonFuelItemIdsForStep(
       input.qualifying_types.length > 0
         ? input.qualifying_types
         : null;
+
+    const isVolumeInput =
+      input.unit.toLowerCase() === "m3" ||
+      (typeof input.per_run_m3 === "number" &&
+        Number.isFinite(input.per_run_m3) &&
+        input.per_run_m3 > 0);
+
+    if (qualifyingTypes && isVolumeInput) {
+      const qualifyingIds = new Set<number>();
+      for (const qt of qualifyingTypes) {
+        if (typeof qt.type_id === "number" && Number.isFinite(qt.type_id)) {
+          qualifyingIds.add(qt.type_id);
+        }
+      }
+      if (qualifyingIds.size === 0) {
+        return {
+          ok: false,
+          reason: `Volume step input "${input.name}" has no valid qualifying_types type_id entries; refusing to execute.`,
+        };
+      }
+
+      const qualifyingStacks = nonFuel
+        .map((stack) => {
+          const key = String(stack.item_id);
+          return {
+            stack,
+            qty: remainingByItemId.get(key) ?? 0,
+            vol: remainingVolByItemId.get(key) ?? null,
+          };
+        })
+        .filter(
+          (entry) =>
+            typeof entry.stack.type_id === "number" &&
+            qualifyingIds.has(entry.stack.type_id) &&
+            entry.qty > 0,
+        );
+
+      const hasFuelQualifying = cargoItems.some(
+        (c) =>
+          c.is_fuel === true &&
+          typeof c.type_id === "number" &&
+          qualifyingIds.has(c.type_id),
+      );
+
+      if (qualifyingStacks.length === 0) {
+        return {
+          ok: false,
+          reason: hasFuelQualifying
+            ? `No non-fuel qualifying cargo stack for volume input "${input.name}" (need ${req} m3). Qualifying fuel stacks are strictly excluded and never consumed.`
+            : `No non-fuel qualifying cargo stack for volume input "${input.name}" (need ${req} m3).`,
+        };
+      }
+
+      const knownVolCandidates = qualifyingStacks.filter(
+        (e): e is { stack: RawCargoItem; qty: number; vol: number } =>
+          e.vol !== null && e.vol > 0,
+      );
+      const unknownVolCandidates = qualifyingStacks.filter((e) => e.vol === null);
+
+      // 1. Prefer smallest single non-fuel qualifying stack whose known volume >= req.
+      const singleSufficientVol = knownVolCandidates
+        .filter((e) => e.vol >= req)
+        .sort((a, b) => {
+          if (a.vol !== b.vol) return a.vol - b.vol;
+          return String(a.stack.item_id).localeCompare(String(b.stack.item_id));
+        });
+
+      if (singleSufficientVol.length > 0) {
+        const chosen = singleSufficientVol[0];
+        const key = String(chosen.stack.item_id);
+        if (!seenIds.has(key)) {
+          seenIds.add(key);
+          selectedIds.push(chosen.stack.item_id);
+        }
+        remainingVolByItemId.set(key, Math.max(0, chosen.vol - req));
+        continue;
+      }
+
+      // 2. Otherwise check same-type_id non-fuel stacks whose known volumes sum >= req.
+      const knownByTypeId = new Map<number, typeof knownVolCandidates>();
+      for (const entry of knownVolCandidates) {
+        const tid = entry.stack.type_id as number;
+        const list = knownByTypeId.get(tid) ?? [];
+        list.push(entry);
+        knownByTypeId.set(tid, list);
+      }
+
+      const sufficientVolGroups = [...knownByTypeId.entries()]
+        .map(([typeId, list]) => ({
+          typeId,
+          list,
+          totalVol: list.reduce((sum, e) => sum + e.vol, 0),
+        }))
+        .filter((g) => g.totalVol >= req)
+        .sort((a, b) => {
+          if (a.totalVol !== b.totalVol) return a.totalVol - b.totalVol;
+          return a.typeId - b.typeId;
+        });
+
+      if (sufficientVolGroups.length > 0) {
+        const group = sufficientVolGroups[0];
+        const ordered = [...group.list].sort((a, b) => {
+          if (a.vol !== b.vol) return a.vol - b.vol;
+          return String(a.stack.item_id).localeCompare(String(b.stack.item_id));
+        });
+        let remainingM3 = req;
+        for (const entry of ordered) {
+          if (remainingM3 <= 0) break;
+          const key = String(entry.stack.item_id);
+          if (!seenIds.has(key)) {
+            seenIds.add(key);
+            selectedIds.push(entry.stack.item_id);
+          }
+          const take = Math.min(entry.vol, remainingM3);
+          remainingVolByItemId.set(key, Math.max(0, entry.vol - take));
+          remainingM3 -= take;
+        }
+        continue;
+      }
+
+      // 3. If ALL qualifying non-fuel stacks had known volume/density, refuse immediately.
+      if (unknownVolCandidates.length === 0) {
+        let bestKnownVol = 0;
+        for (const list of knownByTypeId.values()) {
+          const sum = list.reduce((acc, e) => acc + e.vol, 0);
+          if (sum > bestKnownVol) bestKnownVol = sum;
+        }
+        const bestVolDisplay = Math.round(bestKnownVol * 1000) / 1000;
+        return {
+          ok: false,
+          reason: hasFuelQualifying
+            ? `Insufficient non-fuel qualifying volume for "${input.name}" (need ${req} m3, have ${bestVolDisplay} m3 non-fuel). Qualifying fuel stacks are strictly excluded and never consumed.`
+            : `Insufficient non-fuel qualifying volume for "${input.name}" in cargo (need ${req} m3, have ${bestVolDisplay} m3).`,
+        };
+      }
+
+      // 4. Density/volume omitted in cargo for one or more qualifying non-fuel stacks:
+      // select candidate non-fuel groups by type_id and require preview_recipe proof before start_job.
+      const unknownByTypeId = new Map<number, typeof qualifyingStacks>();
+      for (const entry of qualifyingStacks) {
+        const tid = entry.stack.type_id as number;
+        const list = unknownByTypeId.get(tid) ?? [];
+        list.push(entry);
+        unknownByTypeId.set(tid, list);
+      }
+      const candidateGroups = [...unknownByTypeId.entries()]
+        .filter(([, list]) => list.some((e) => e.vol === null))
+        .map(([typeId, list]) => ({
+          typeId,
+          itemIds: [...list]
+            .sort((a, b) => a.qty - b.qty)
+            .map((e) => e.stack.item_id),
+          totalQty: list.reduce((sum, e) => sum + e.qty, 0),
+        }))
+        .sort((a, b) => {
+          if (a.totalQty !== b.totalQty) return a.totalQty - b.totalQty;
+          return a.typeId - b.typeId;
+        });
+
+      needsPreviewValidation = true;
+      unverifiedVolumeInputs.push(input.name);
+      previewExtraGroups.push(candidateGroups.map((g) => g.itemIds));
+      for (const id of candidateGroups[0].itemIds) {
+        const key = String(id);
+        if (!seenIds.has(key)) {
+          seenIds.add(key);
+          selectedIds.push(id);
+        }
+      }
+      continue;
+    }
 
     if (qualifyingTypes) {
       const qualifyingIds = new Set<number>();
@@ -542,7 +750,139 @@ export function selectNonFuelItemIdsForStep(
     }
   }
 
+  if (needsPreviewValidation) {
+    // Build deduplicated candidate item_id sets for preview_recipe validation.
+    const baseFixedIds = selectedIds.filter(
+      (id) => !previewExtraGroups.some((groups) => groups[0]?.includes(id)),
+    );
+    const candidateSets: Array<Array<number | string>> = [];
+    const combine = (idx: number, acc: Array<number | string>) => {
+      if (candidateSets.length >= 16) return;
+      if (idx >= previewExtraGroups.length) {
+        const dedup: Array<number | string> = [];
+        const seen = new Set<string>();
+        for (const id of [...baseFixedIds, ...acc]) {
+          const k = String(id);
+          if (!seen.has(k)) {
+            seen.add(k);
+            dedup.push(id);
+          }
+        }
+        candidateSets.push(dedup);
+        return;
+      }
+      for (const groupIds of previewExtraGroups[idx]) {
+        combine(idx + 1, [...acc, ...groupIds]);
+      }
+    };
+    combine(0, []);
+
+    return {
+      ok: true,
+      itemIds: candidateSets[0] ?? selectedIds,
+      needsPreviewValidation: true,
+      unverifiedVolumeInputs,
+      previewCandidateSets: candidateSets.length > 0 ? candidateSets : [selectedIds],
+    };
+  }
+
   return { ok: true, itemIds: selectedIds };
+}
+
+interface RawPreviewRecipeValidationResponse {
+  runs?: number;
+  max_runs?: number;
+  seconds?: number;
+  error?: unknown;
+  outputs?: unknown[];
+}
+
+/**
+ * Resolves non-fuel cargo item_ids for a craft step and — whenever a volume-based
+ * trait input lacked cargo density/volume data — strictly validates the chosen
+ * non-fuel stacks through allowlisted read-only `preview_recipe` BEFORE `start_job`.
+ * Refuses safely with a specific reason if volume cannot be proven.
+ */
+export async function resolveAndValidateStepItemIds(
+  readBridge: Bridge,
+  cargoItems: RawCargoItem[],
+  step: CraftPlan["steps"][number],
+  facilityModuleId: number | string,
+): Promise<{ ok: true; itemIds: Array<number | string>; validatedViaPreview?: boolean } | { ok: false; reason: string }> {
+  const selection = selectNonFuelItemIdsForStep(cargoItems, step.inputs);
+  if (!selection.ok) {
+    return selection;
+  }
+
+  if (!selection.needsPreviewValidation) {
+    return { ok: true, itemIds: selection.itemIds };
+  }
+
+  const unverifiedLabel = (selection.unverifiedVolumeInputs ?? []).join(", ");
+  if (typeof readBridge.callAllowlistedDownstream !== "function") {
+    return {
+      ok: false,
+      reason: `Cannot prove volume for "${unverifiedLabel}": cargo density/volume is unknown and preview_recipe validation is unavailable; refusing start_job.`,
+    };
+  }
+
+  const candidateSets = selection.previewCandidateSets ?? [selection.itemIds];
+  let lastRefusal = "preview_recipe did not confirm sufficient volume";
+
+  for (const candidateIds of candidateSets) {
+    try {
+      const preview =
+        await readBridge.callAllowlistedDownstream<RawPreviewRecipeValidationResponse>(
+          "preview_recipe",
+          {
+            module_id: facilityModuleId,
+            recipe_id: step.recipe_id,
+            item_ids: candidateIds,
+            runs: step.runs,
+          },
+        );
+
+      if (!preview || typeof preview !== "object" || preview.error) {
+        lastRefusal = `preview_recipe returned an invalid or error response`;
+        continue;
+      }
+
+      const maxRuns = finiteNum(preview.max_runs);
+      const runsVal = finiteNum(preview.runs);
+
+      if (maxRuns !== null && maxRuns < step.runs) {
+        lastRefusal = `preview_recipe reported max_runs=${maxRuns} (need ${step.runs} run(s))`;
+        continue;
+      }
+      if (runsVal !== null && runsVal < step.runs) {
+        lastRefusal = `preview_recipe reported runs=${runsVal} (need ${step.runs} run(s))`;
+        continue;
+      }
+      if (maxRuns === null && runsVal === null) {
+        lastRefusal = `preview_recipe omitted both runs and max_runs; cannot prove volume covers ${step.runs} run(s)`;
+        continue;
+      }
+
+      return {
+        ok: true,
+        itemIds: candidateIds,
+        validatedViaPreview: true,
+      };
+    } catch (e) {
+      if (
+        e instanceof BridgeError &&
+        ["api_disabled", "permission_denied", "not_connected"].includes(e.code)
+      ) {
+        throw e;
+      }
+      lastRefusal = e instanceof Error ? e.message : String(e);
+    }
+  }
+
+  return {
+    ok: false,
+    reason: `Volume could not be proven via preview_recipe for "${unverifiedLabel}" (${step.runs} run(s) on ${step.facility}): ${lastRefusal}. Refusing to execute start_job.`,
+  };
 }
 
 /**
@@ -740,12 +1080,15 @@ export async function runCraftAction(
       });
     }
 
-    // Re-read cargo and pick ONLY non-fuel item_ids (hard fuel protection).
+    // Re-read cargo and pick ONLY non-fuel item_ids (hard fuel protection +
+    // preview_recipe validation whenever a volume-based trait input lacks density data).
     const cargo =
       await readBridge.callAllowlistedDownstream!<RawCargoResponse>("list_cargo");
-    const selection = selectNonFuelItemIdsForStep(
+    const selection = await resolveAndValidateStepItemIds(
+      readBridge,
       cargo.items ?? [],
-      step.inputs,
+      step,
+      facility.module_id,
     );
     if (!selection.ok) {
       return stripForbiddenFields({
@@ -761,18 +1104,104 @@ export async function runCraftAction(
       });
     }
 
+    // Ensure action client is connected BEFORE dispatching start_job.
+    // If pipe drops BEFORE start_job is dispatched, reconnect once safely.
+    try {
+      await actionCaller.connect();
+    } catch (e) {
+      if (isPipeClosedError(e)) {
+        await actionCaller.close?.();
+        await actionCaller.connect();
+      } else {
+        throw e;
+      }
+    }
+
     // Start the single job via separate `muaddib-actions` client (`industry` scope).
-    await actionCaller.callActionTool("start_job", {
+    // If pipe drops BEFORE dispatch (explicit dispatched === false), reconnect & retry once.
+    // If pipe drops AFTER dispatch (in-flight), NEVER double-execute — report unknown outcome!
+    const startJobArgs = {
       module_id: facility.module_id,
       recipe_id: step.recipe_id,
       runs: step.runs,
       item_ids: selection.itemIds,
-    });
+    };
+    try {
+      await actionCaller.callActionTool("start_job", startJobArgs);
+    } catch (e) {
+      if (isPipeClosedError(e)) {
+        const failedBeforeDispatch =
+          e instanceof BridgeError && e.dispatched === false;
+        if (failedBeforeDispatch) {
+          await actionCaller.close?.();
+          await actionCaller.connect();
+          try {
+            await actionCaller.callActionTool("start_job", startJobArgs);
+          } catch (retryErr) {
+            if (isPipeClosedError(retryErr)) {
+              const postDispatch =
+                !(retryErr instanceof BridgeError && retryErr.dispatched === false);
+              return stripForbiddenFields({
+                tool: "craft",
+                mode: "aborted",
+                executed: postDispatch || completedSteps.length > 0,
+                outcome_unknown: postDispatch,
+                aborted: true,
+                aborted_at_step: i + 1,
+                abort_reason: postDispatch
+                  ? `Downstream pipe closed after start_job was dispatched for step ${i + 1} ("${step.recipe}") — outcome is unknown; refusing to retry to prevent double-execution. Check ${step.facility} in-game.`
+                  : `Downstream pipe closed before start_job could be dispatched for step ${i + 1} ("${step.recipe}") even after reconnecting once.`,
+                completed_steps: completedSteps,
+                fuel_stacks_consumed: 0,
+                retryable: false,
+              });
+            }
+            throw retryErr;
+          }
+        } else {
+          // Pipe dropped during/after start_job dispatch -> NEVER retry / double-execute!
+          return stripForbiddenFields({
+            tool: "craft",
+            mode: "aborted",
+            executed: true,
+            outcome_unknown: true,
+            aborted: true,
+            aborted_at_step: i + 1,
+            abort_reason: `Downstream pipe closed after start_job was dispatched for step ${i + 1} ("${step.recipe}") — outcome is unknown; refusing to retry to prevent double-execution. Check ${step.facility} in-game.`,
+            completed_steps: completedSteps,
+            fuel_stacks_consumed: 0,
+            retryable: false,
+          });
+        }
+      } else {
+        throw e;
+      }
+    }
 
     // Wait for completion, checking safety stops on every poll.
     let finished = false;
     for (let poll = 0; poll < maxPollsPerStep; poll++) {
-      const loopSafety = await checkSafetyStops(readBridge, options);
+      let loopSafety: SafetyCheckResult;
+      let indPoll: RawIndustryResponse;
+      try {
+        loopSafety = await checkSafetyStops(readBridge, options);
+      } catch (e) {
+        if (isPipeClosedError(e)) {
+          return stripForbiddenFields({
+            tool: "craft",
+            mode: "aborted",
+            executed: true,
+            outcome_unknown: true,
+            aborted: true,
+            aborted_at_step: i + 1,
+            abort_reason: `Downstream pipe closed during post-dispatch safety poll for step ${i + 1} ("${step.recipe}") — job was already dispatched; outcome is unknown (will not re-execute). Check ${step.facility} in-game.`,
+            completed_steps: completedSteps,
+            fuel_stacks_consumed: 0,
+            retryable: false,
+          });
+        }
+        throw e;
+      }
       if (!loopSafety.safe) {
         // Best-effort safe stop of running job before aborting.
         let stopIssued = false;
@@ -800,10 +1229,28 @@ export async function runCraftAction(
         });
       }
 
-      const indPoll =
-        await readBridge.callAllowlistedDownstream!<RawIndustryResponse>(
-          "list_industry",
-        );
+      try {
+        indPoll =
+          await readBridge.callAllowlistedDownstream!<RawIndustryResponse>(
+            "list_industry",
+          );
+      } catch (e) {
+        if (isPipeClosedError(e)) {
+          return stripForbiddenFields({
+            tool: "craft",
+            mode: "aborted",
+            executed: true,
+            outcome_unknown: true,
+            aborted: true,
+            aborted_at_step: i + 1,
+            abort_reason: `Downstream pipe closed while polling ${step.facility} for step ${i + 1} ("${step.recipe}") — job was already dispatched; outcome is unknown (will not re-execute). Check ${step.facility} in-game.`,
+            completed_steps: completedSteps,
+            fuel_stacks_consumed: 0,
+            retryable: false,
+          });
+        }
+        throw e;
+      }
       const liveFac = (indPoll.modules ?? []).find(
         (m) => String(m.module_id) === String(facility.module_id),
       );
@@ -847,10 +1294,28 @@ export async function runCraftAction(
     }
 
     // Collect output into ship cargo (destination_id: 0) before the next dependent step.
-    await actionCaller.callActionTool("collect_output", {
-      module_id: facility.module_id,
-      destination_id: 0,
-    });
+    try {
+      await actionCaller.callActionTool("collect_output", {
+        module_id: facility.module_id,
+        destination_id: 0,
+      });
+    } catch (e) {
+      if (isPipeClosedError(e)) {
+        return stripForbiddenFields({
+          tool: "craft",
+          mode: "aborted",
+          executed: true,
+          outcome_unknown: true,
+          aborted: true,
+          aborted_at_step: i + 1,
+          abort_reason: `Downstream pipe closed during collect_output for step ${i + 1} ("${step.recipe}") — job completed on ${step.facility}; outcome of collection is unknown (will not re-execute). Check ${step.facility} in-game.`,
+          completed_steps: completedSteps,
+          fuel_stacks_consumed: 0,
+          retryable: false,
+        });
+      }
+      throw e;
+    }
 
     completedSteps.push({
       step: i + 1,
