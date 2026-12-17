@@ -1,9 +1,9 @@
 # Muad'Dib (`muaddib-mcp`)
 
-[![CI](https://github.com/OWNER/REPO/actions/workflows/ci.yml/badge.svg)](https://github.com/OWNER/REPO/actions/workflows/ci.yml)
-[![Release Candidate](https://img.shields.io/badge/release-1.0.0--rc.2-blue.svg)](./CHANGELOG.md)
+[![CI](https://github.com/bonesy512/muaddib-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/bonesy512/muaddib-mcp/actions/workflows/ci.yml)
+[![Release Candidate](https://img.shields.io/badge/release-1.0.0--rc.3-blue.svg)](./CHANGELOG.md)
 [![npm version](https://img.shields.io/npm/v/muaddib-mcp.svg)](https://www.npmjs.com/package/muaddib-mcp)
-<!-- Release candidate 1.0.0-rc.2 (not yet published to npm). Update OWNER/REPO in the CI badge URL after your first push; the npm badge activates upon first npm publish. -->
+<!-- Release candidate 1.0.0-rc.3 (not yet published to npm; the npm badge activates upon first npm publish). -->
 
 > **It sees. It warns. It never flies your ship.**
 
@@ -11,7 +11,7 @@ A trustworthy, local-only, observe-only [Model Context Protocol (MCP)](https://m
 
 EVE Frontier's official Ghost Protocol MCP server exposes 301 tools across 13 scopes, including flight, fitting, cargo destruction, and on-chain wallet signing. **Muad'Dib (`muaddib-mcp`)** wraps that local server behind fifteen narrow, read-only tools, four MCP prompts, three read-only MCP resources, a live watch CLI, a boarded-ship `validate` harness, an opt-in local journal with 7-day history and anomaly detection, and an opt-in local plugin API designed for AI assistants (Antigravity/Gemini, Claude Desktop, Claude Code, Cursor, VS Code, Ollama), stripping sensitive identity, coordinate, and other-player data before anything reaches the model.
 
-> **Read-only by default (`1.0.0-rc.2`).** Muad'Dib pairs read-only under program name `muaddib` (`--scopes observe`, overridable via `MUADDIB_PROGRAM`) and exposes only 15 read-only tools out of the box. Opt-in, confirmation-gated v2 action tools (`craft`, `raise_shield`, and preview-only `mine`) are **off by default** (not registered unless `MUADDIB_ACTIONS=1`) and use a separate `muaddib-actions` pairing—see [docs/V2-ACTIONS.md](./docs/V2-ACTIONS.md).
+> **Read-only by default (`1.0.0-rc.3`).** Muad'Dib pairs read-only under program name `muaddib` (`--scopes observe`, overridable via `MUADDIB_PROGRAM`) and exposes only 15 read-only tools out of the box. Opt-in, confirmation-gated v2 action tools (`craft`, `raise_shield`, and preview-only `mine`) are **off by default** (not registered unless `MUADDIB_ACTIONS=1`) and use a separate `muaddib-actions` pairing—see [docs/V2-ACTIONS.md](./docs/V2-ACTIONS.md).
 
 ## How Muad'Dib Compares
 
@@ -68,24 +68,38 @@ See [docs/TOOLS.md](./docs/TOOLS.md) for full input schemas, output shapes, `--m
 
 Requires **Node.js 20+** and a local **EVE Frontier** installation with Ghost Protocol enabled.
 
-### Install via `npx` *(coming with v1.0)*
+### Install via `npx muaddib-mcp` *(coming with npm publish)*
 
-Once published to npm for v1.0, you will be able to run Muad'Dib directly without cloning:
+Once published to npm, you can run Muad'Dib directly with zero local clone or build step:
 
 ```bash
-# Coming with v1.0 (not published to npm yet):
-npx -y muaddib-mcp setup
+# Coming with npm publish (not published to npm yet):
+npx -y muaddib-mcp setup --client npx
 npx -y muaddib-mcp doctor
+npx -y muaddib-mcp validate
 npx -y muaddib-mcp watch --interval 15
 ```
 
-Until v1.0 is published, build from source using the steps below.
+Example MCP client config once published (print anytime via `node dist/index.js setup --client npx`):
+
+```json
+{
+  "mcpServers": {
+    "muaddib": {
+      "command": "npx",
+      "args": ["-y", "muaddib-mcp"]
+    }
+  }
+}
+```
+
+Until npm publish, build from source using the steps below.
 
 ### 1. Build the server
 
 ```bash
-git clone <repo-url>
-cd ghost-protocol-mcp
+git clone https://github.com/bonesy512/muaddib-mcp.git
+cd muaddib-mcp
 npm install
 npm run build
 ```
@@ -96,8 +110,9 @@ Print copy-paste setup instructions (PowerShell `--scopes observe` pair command 
 node dist/index.js setup
 
 # Or print the exact config snippet and file path for a specific client:
-# Supported: antigravity, claude-desktop, claude-code, cursor, vscode, ollama
+# Supported: antigravity, claude-desktop, claude-code, cursor, vscode, ollama, npx
 node dist/index.js setup --client vscode
+node dist/index.js setup --client npx
 ```
 
 ### 2. Pair read-only with EVE Frontier
@@ -259,8 +274,9 @@ npm run preflight
 - [Official Tool Inventory (`docs/official-tools.md`)](./docs/official-tools.md) — Full 301-tool audit of EVE Frontier's official Ghost Protocol server and v1 mapping.
 - [Security Policy (`SECURITY.md`)](./SECURITY.md) — Threat model, allowlist exclusions, plugin boundaries, key handling, and private vulnerability reporting.
 - [Contributing (`CONTRIBUTING.md`)](./CONTRIBUTING.md) — Local test workflow, `--mock` mode, non-negotiable trust rules, and PR checklist.
-- [Changelog (`CHANGELOG.md`)](./CHANGELOG.md) — Version history including `1.0.0-rc.2`, `1.0.0-rc.1`, `0.4.0`, and `0.1.0`.
-- [Release Checklist (`docs/RELEASE.md`)](./docs/RELEASE.md) — Step-by-step GitHub, npm provenance, MCP Registry, and clean-machine publish verification guide.
+- [Changelog (`CHANGELOG.md`)](./CHANGELOG.md) — Version history including `1.0.0-rc.3`, `1.0.0-rc.2`, `1.0.0-rc.1`, `0.4.0`, and `0.1.0`.
+- [Live Validation Runbook (`docs/LIVE-VALIDATION.md`)](./docs/LIVE-VALIDATION.md) — Exact boarded-ship checklist (pair, `doctor`, `validate`, `get_briefing`, `craft` dry-run + small craft, `raise_shield` dry-run, 5-minute `watch`, and local journal).
+- [Release Checklist (`docs/RELEASE.md`)](./docs/RELEASE.md) — Step-by-step GitHub, npm provenance, MCP Registry (`io.github.bonesy512/muaddib-mcp`), and clean-machine publish verification guide.
 - [Launch Announcements (`docs/ANNOUNCE.md`)](./docs/ANNOUNCE.md) — Builder-voice announcement drafts for X/Twitter, Reddit/forums, and Discord.
 - [Copilot Examples (`examples/`)](./examples/) — Ready-to-use prompts for morning briefings, crafting planning, and material hunting.
 

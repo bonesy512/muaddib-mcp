@@ -115,6 +115,7 @@ export const SUPPORTED_SETUP_CLIENTS = [
   "cursor",
   "vscode",
   "ollama",
+  "npx",
 ] as const;
 
 export type SetupClientPreset = (typeof SUPPORTED_SETUP_CLIENTS)[number];
@@ -310,16 +311,73 @@ export function formatClientPreset(
     2,
   );
 
+  const npxMcpServersJson = JSON.stringify(
+    {
+      mcpServers: {
+        muaddib: {
+          command: "npx",
+          args: ["-y", "muaddib-mcp"],
+        },
+      },
+    },
+    null,
+    2,
+  );
+
+  const npxVscodeJson = JSON.stringify(
+    {
+      servers: {
+        muaddib: {
+          type: "stdio",
+          command: "npx",
+          args: ["-y", "muaddib-mcp"],
+        },
+      },
+    },
+    null,
+    2,
+  );
+
   const meta = s.clients[normalized];
   const title = meta.title;
   const configPath = meta.configPath;
+  const heading = interpolate(s.presetTitle, { title });
+
+  if (normalized === "npx") {
+    const lines = [
+      heading,
+      "=".repeat(heading.length),
+      "",
+      s.presetNpxComingNote,
+      "",
+      interpolate(s.presetConfigFile, { configPath }),
+      "",
+      npxMcpServersJson,
+      "",
+      s.presetNpxVscodeHeading,
+      npxVscodeJson,
+      "",
+      s.presetNpxClaudeCodeOneLiner,
+      "",
+      s.presetPairHeading,
+      `  ${pairCommand}`,
+      "",
+      s.presetVerifyHeading,
+      "  npx -y muaddib-mcp doctor",
+    ];
+    return {
+      ok: true,
+      client: normalized,
+      text: lines.join("\n"),
+    };
+  }
+
   const snippet = normalized === "vscode" ? vscodeJson : standardMcpServersJson;
   const extraLine =
     normalized === "claude-code"
       ? interpolate(s.presetClaudeCodeOneLiner, { distIndexPath })
       : null;
 
-  const heading = interpolate(s.presetTitle, { title });
   const lines = [
     heading,
     "=".repeat(heading.length),

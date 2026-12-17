@@ -5530,7 +5530,7 @@ describe("Dev sprint part 3 (compare_materials, plan_route, plugin API, setup --
     }
   });
 
-  it("setup --client prints exact config snippet and file path for all six client presets while leaving default setup unchanged", () => {
+  it("setup --client prints exact config snippet and file path for all seven client presets (including npx) while leaving default setup unchanged", () => {
     assert.deepEqual(parseSetupArgs([]), { client: undefined, actions: false });
     assert.deepEqual(parseSetupArgs(["--client", "vscode"]), {
       client: "vscode",
@@ -5538,6 +5538,10 @@ describe("Dev sprint part 3 (compare_materials, plan_route, plugin API, setup --
     });
     assert.deepEqual(parseSetupArgs(["--client=claude-code"]), {
       client: "claude-code",
+      actions: false,
+    });
+    assert.deepEqual(parseSetupArgs(["--client", "npx"]), {
+      client: "npx",
       actions: false,
     });
     assert.deepEqual(parseSetupArgs(["--actions"]), {
@@ -5553,6 +5557,7 @@ describe("Dev sprint part 3 (compare_materials, plan_route, plugin API, setup --
       "cursor",
       "vscode",
       "ollama",
+      "npx",
     ]);
 
     const expectedPaths: Record<string, RegExp> = {
@@ -5562,6 +5567,7 @@ describe("Dev sprint part 3 (compare_materials, plan_route, plugin API, setup --
       cursor: /\.cursor\/mcp\.json/,
       vscode: /\.vscode\/mcp\.json.*"servers".*"type":\s*"stdio"/s,
       ollama: /\.ollama\/mcp\.json/,
+      npx: /"command":\s*"npx".*"-y".*"muaddib-mcp".*npx -y muaddib-mcp doctor/s,
     };
 
     for (const clientName of SUPPORTED_SETUP_CLIENTS) {
@@ -5573,12 +5579,21 @@ describe("Dev sprint part 3 (compare_materials, plan_route, plugin API, setup --
       assert.match(preset.text, expectedPaths[clientName], clientName);
       assert.match(preset.text, /--program muaddib/, clientName);
       assert.match(preset.text, /pair --scopes observe/, clientName);
-      assert.equal(preset.text.includes(distPath.replace(/\\/g, "\\\\")) || preset.text.includes(distPath), true);
+      if (clientName === "npx") {
+        assert.match(preset.text, /published to npm/i);
+        assert.match(preset.text, /claude mcp add muaddib -- npx -y muaddib-mcp/);
+      } else {
+        assert.equal(
+          preset.text.includes(distPath.replace(/\\/g, "\\\\")) ||
+            preset.text.includes(distPath),
+          true,
+        );
+      }
     }
 
     const bad = formatClientPreset("nonexistent-client");
     assert.equal(bad.ok, false);
-    assert.match(bad.text, /antigravity, claude-desktop, claude-code, cursor, vscode, ollama/);
+    assert.match(bad.text, /antigravity, claude-desktop, claude-code, cursor, vscode, ollama, npx/);
   });
 });
 
@@ -7269,6 +7284,40 @@ describe("Muad'Dib intelligence + ecosystem stride", () => {
         ),
       ) as { dependencies?: Record<string, string> };
       assert.equal("discord.js" in (bridgePkg.dependencies ?? {}), true);
+
+      // Verify distribution manifest sync (package.json <-> server.json)
+      const fullRootPkg = JSON.parse(
+        fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"),
+      ) as {
+        name: string;
+        version: string;
+        mcpName: string;
+        bin: Record<string, string>;
+        engines: { node: string };
+        files: string[];
+        repository: { url: string };
+      };
+      const serverJson = JSON.parse(
+        fs.readFileSync(path.join(repoRoot, "server.json"), "utf8"),
+      ) as {
+        name: string;
+        title: string;
+        version: string;
+        repository: { url: string };
+        packages: Array<{ identifier: string; version: string }>;
+      };
+      assert.equal(fullRootPkg.name, "muaddib-mcp");
+      assert.equal(fullRootPkg.bin["muaddib-mcp"], "dist/index.js");
+      assert.equal(fullRootPkg.engines.node, ">=20");
+      assert.equal(fullRootPkg.mcpName, "io.github.bonesy512/muaddib-mcp");
+      assert.equal(serverJson.name, fullRootPkg.mcpName);
+      assert.equal(serverJson.title, "Muad'Dib");
+      assert.equal(serverJson.version, fullRootPkg.version);
+      assert.equal(serverJson.packages[0].identifier, fullRootPkg.name);
+      assert.equal(serverJson.packages[0].version, fullRootPkg.version);
+      assert.equal(serverJson.repository.url, "https://github.com/bonesy512/muaddib-mcp");
+      assert.equal(fullRootPkg.repository.url, "https://github.com/bonesy512/muaddib-mcp.git");
+      assert.equal(fullRootPkg.files.includes("!examples/**/node_modules/**"), true);
     } finally {
       await client.close();
       await server.close();

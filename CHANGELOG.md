@@ -6,8 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.0.0-rc.3] - 2026-12-17
+
+Release candidate 3 adds the boarded-ship validation harness (`validate`), 30-second daily briefing (`get_briefing`), opt-in goal tracking (`track_goals`), 7-day local journal analytics and deterministic anomaly detection, i18n-ready CLI strings, the ecosystem pack (3 example plugins, standalone Discord bridge, offline SVG dashboard), and npm / MCP Registry distribution readiness (`io.github.bonesy512/muaddib-mcp`). Not published to npm yet.
+
 ### Added
 
+- **Distribution & MCP Registry readiness (`package.json`, `server.json`, `src/setup.ts`, `docs/LIVE-VALIDATION.md`, `docs/RELEASE.md`):**
+  - Finalized `server.json` and `package.json` with real repository `https://github.com/bonesy512/muaddib-mcp`, MCP Registry name `io.github.bonesy512/muaddib-mcp`, `bin` (`muaddib-mcp`), `engines` (`>=20`), and explicit `files` exclusions preventing `examples/**/node_modules`, `.env`, `.jsonl`, `.log`, and `.tgz` from entering npm tarballs.
+  - Added `setup --client npx` preset printing zero-install `npx -y muaddib-mcp` configs (clearly marked coming with npm publish) alongside `README.md` `npx` install instructions.
+  - Added `docs/LIVE-VALIDATION.md`: exact 8-step boarded-ship live validation runbook (`pair`, `doctor`, `validate`, `get_briefing`, `craft` dry-run + confirmed small craft, `raise_shield` dry-run, 5-minute `watch`, and local journal/dashboard verification) with expected outputs and failure capture guides.
 - **Session history & 7-day journal analytics (`src/journal.ts`, `src/history.ts`, `src/watch.ts`, `src/index.ts`, `src/briefing.ts`):** Added opt-in `session_start` and `session_end` journal events on `watch` and MCP server start/stop (still off by default unless `MUADDIB_JOURNAL=1`), plus `history_7d` inside `get_briefing` reporting 7-day `sessions_count`, `total_watch_time_minutes`, `recurring_alerts` with trend (`increasing` | `decreasing` | `stable`, labeled `estimate`), and `plan_session` goal history with objective completion signals (`completed` | `in_progress` | `unmatched`, labeled `estimate`).
 - **`track_goals` read-only tool (`src/goals.ts`, `src/tools.ts`, `src/resources.ts`):** Records explicit goal intent (`goal_track`) to `~/.muaddib/journal.jsonl` only when `MUADDIB_JOURNAL=1` (returning `status: "not_recorded"` with explanation and creating no files when off), and lists tracked goals (`first_seen`, `last_seen`, `days_active`, `mentions`, `sources`, live `related_objective` or `null`) without fabricating progress. Brings the read-only surface to 15 tools (conformance-tested).
 - **Deterministic anomaly detection (`src/history.ts`, `src/advise.ts`, `src/briefing.ts`):** Flags `alert_frequency_spike` (>= 2.0x 7-day baseline, min 3 alerts/24h), `fuel_burn_rate_change` (+/-35% vs baseline mean across >= 3 samples), and `heat_event_clustering` (>= 3 overheat alerts within 30 min), citing exact supporting data and staying explicitly `quiet` when fewer than 3 sessions are recorded.

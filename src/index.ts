@@ -54,7 +54,7 @@ async function runServer() {
 
   const server = new McpServer({
     name: "muaddib",
-    version: "1.0.0-rc.2",
+    version: "1.0.0-rc.3",
   });
 
   registerTools(server, bridge);

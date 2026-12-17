@@ -1,18 +1,18 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.OWNER/muaddib-mcp",
-  "title": "Muad'Dib (PLACEHOLDER — replace OWNER before registry submit)",
-  "description": "It sees. It warns. It never flies your ship. Local-only, observe-only MCP layer over EVE Frontier's official Ghost Protocol server.",
-  "version": "1.0.0-rc.2",
+  "name": "io.github.bonesy512/muaddib-mcp",
+  "title": "Muad'Dib",
+  "description": "It sees. It warns. It never flies your ship. Local-only, observe-only-by-default MCP layer over EVE Frontier's official Ghost Protocol server.",
+  "version": "1.0.0-rc.3",
   "repository": {
-    "url": "https://github.com/OWNER/muaddib-mcp",
+    "url": "https://github.com/bonesy512/muaddib-mcp",
     "source": "github"
   },
   "packages": [
     {
       "registryType": "npm",
       "identifier": "muaddib-mcp",
-      "version": "1.0.0-rc.2",
+      "version": "1.0.0-rc.3",
       "transport": {
         "type": "stdio"
       },

@@ -373,13 +373,13 @@ export async function runValidate(
 
   const server = new McpServer({
     name: "muaddib-validate",
-    version: "1.0.0-rc.2",
+    version: "1.0.0-rc.3",
   });
   registerTools(server, bridge, { journal: options.journal });
 
   const client = new Client({
     name: "muaddib-validate-client",
-    version: "1.0.0-rc.2",
+    version: "1.0.0-rc.3",
   });
   const [clientTransport, serverTransport] =
     InMemoryTransport.createLinkedPair();

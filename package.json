@@ -1,7 +1,7 @@
 {
   "name": "muaddib-mcp",
-  "version": "1.0.0-rc.2",
-  "mcpName": "io.github.OWNER/muaddib-mcp",
+  "version": "1.0.0-rc.3",
+  "mcpName": "io.github.bonesy512/muaddib-mcp",
   "description": "Muad'Dib — It sees. It warns. It never flies your ship. Local-only, observe-only MCP layer over EVE Frontier's Ghost Protocol.",
   "keywords": [
     "mcp",
@@ -11,7 +11,11 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/OWNER/muaddib-mcp.git"
+    "url": "https://github.com/bonesy512/muaddib-mcp.git"
+  },
+  "homepage": "https://github.com/bonesy512/muaddib-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/bonesy512/muaddib-mcp/issues"
   },
   "type": "module",
   "bin": {
@@ -23,7 +27,15 @@
     "LICENSE",
     "CHANGELOG.md",
     "docs",
-    "examples"
+    "examples",
+    "!dist/*.test.*",
+    "!examples/**/node_modules/**",
+    "!examples/**/package-lock.json",
+    "!examples/**/.env",
+    "!examples/**/.env.local",
+    "!**/*.jsonl",
+    "!**/*.log",
+    "!**/*.tgz"
   ],
   "publishConfig": {
     "access": "public",

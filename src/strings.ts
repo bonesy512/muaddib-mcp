@@ -120,6 +120,9 @@ export interface SetupStrings {
   presetPairHeading: string;
   presetVerifyHeading: string;
   presetClaudeCodeOneLiner: string;
+  presetNpxComingNote: string;
+  presetNpxVscodeHeading: string;
+  presetNpxClaudeCodeOneLiner: string;
   clients: {
     antigravity: { title: string; configPath: string };
     "claude-desktop": { title: string; configPath: string };
@@ -127,6 +130,7 @@ export interface SetupStrings {
     cursor: { title: string; configPath: string };
     vscode: { title: string; configPath: string };
     ollama: { title: string; configPath: string };
+    npx: { title: string; configPath: string };
   };
 }
 
@@ -307,6 +311,11 @@ const EN_STRINGS: CliStrings = Object.freeze({
     presetVerifyHeading: "Verify with doctor:",
     presetClaudeCodeOneLiner:
       'CLI one-liner: claude mcp add muaddib -- node "{distIndexPath}"',
+    presetNpxComingNote:
+      "Note: `npx -y muaddib-mcp` activates once muaddib-mcp is published to npm. Until then, build from source and run `node dist/index.js setup`.",
+    presetNpxVscodeHeading: "VS Code (.vscode/mcp.json | User mcp.json):",
+    presetNpxClaudeCodeOneLiner:
+      "Claude Code CLI one-liner: claude mcp add muaddib -- npx -y muaddib-mcp",
     clients: Object.freeze({
       antigravity: Object.freeze({
         title: "Antigravity",
@@ -332,6 +341,11 @@ const EN_STRINGS: CliStrings = Object.freeze({
       ollama: Object.freeze({
         title: "Ollama (MCP host / mcphost / ollama-mcp-bridge)",
         configPath: "~/.ollama/mcp.json (or ~/.mcp.json for mcphost)",
+      }),
+      npx: Object.freeze({
+        title: "npx (Zero-Install — coming with npm publish)",
+        configPath:
+          "Antigravity (~/.gemini/config/mcp_config.json) | Claude Desktop | Cursor | Claude Code (.mcp.json) | Ollama",
       }),
     }),
   }),

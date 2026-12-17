@@ -1,16 +1,16 @@
-# Launch Announcement Drafts — Muad'Dib (`muaddib-mcp` v1.0.0-rc.2)
+# Launch Announcement Drafts — Muad'Dib (`muaddib-mcp` v1.0.0-rc.3)
 
-> **Before posting:** Replace all clearly marked URL placeholders:
-> - `<REPO_URL>` -> `https://github.com/OWNER/muaddib-mcp`
+> **Before posting:** Confirm repository and package URLs are live:
+> - `<REPO_URL>` -> `https://github.com/bonesy512/muaddib-mcp`
 > - `<NPM_URL>` -> `https://www.npmjs.com/package/muaddib-mcp`
-> - If publishing before `v1.0.0` hits npm, keep the source-build install command and note `npx` arrives with the npm release.
+> - If publishing before `v1.0.0` hits npm, keep the source-build install command and note `npx -y muaddib-mcp` arrives with the npm publish.
 
 ---
 
 ## 1. X / Twitter Thread (5 Posts Max — Post 1 Standalone)
 
 ### Post 1 (Standalone)
-Built **Muad'Dib (`muaddib-mcp` v1.0.0-rc.2)** — a local-only, free (MIT), observe-only-by-default MCP server for EVE Frontier's official Ghost Protocol client.
+Built **Muad'Dib (`muaddib-mcp` v1.0.0-rc.3)** — a local-only, free (MIT), observe-only-by-default MCP server for EVE Frontier's official Ghost Protocol client.
 
 It sees. It warns. It never flies your ship.
 
@@ -49,7 +49,7 @@ Runs cleanly outside an AI chat too:
 - Opt-in local JSONL journal (`MUADDIB_JOURNAL=1`), read-only plugins (`MUADDIB_PLUGINS=1`), and confirmation-gated v2 actions (`MUADDIB_ACTIONS=1`: `craft`, `raise_shield`, preview-only `mine` — never `wallet`, `combat`, `fleet`, `social`, or `build`; `self_destruct`/`jettison`/`delete_crown`/`sever_connection` permanently banned)
 
 ### Post 5 (Honest RC Status & Feedback)
-`v1.0.0-rc.2` passes 59 unit + trust-conformance tests and works offline via `--mock` before pairing with the live game.
+`v1.0.0-rc.3` passes 59 unit + trust-conformance tests and works offline via `--mock` before pairing with the live game.
 
 Honest caveat before `1.0.0`: `list_targets` (`attacking_me` / `targeted_by`) was live-validated in RC2, while boarded-ship live previews of fitted Displacement Shield flags, online facility `preview_recipe`/`start_job`, and scanned-rock `materials[].variant` bands remain pending a boarded-ship session with online facilities. Bug reports and `doctor` output welcome at `<REPO_URL>`.
 
@@ -57,7 +57,7 @@ Honest caveat before `1.0.0`: `list_targets` (`attacking_me` / `targeted_by`) wa
 
 ## 2. Reddit / Forum Post
 
-**Title:** I built Muad'Dib (`muaddib-mcp` v1.0.0-rc.2) — a local-only, observe-only-by-default MCP wrapper for EVE Frontier's Ghost Protocol (13 read-only tools + opt-in confirmation-gated V2 actions)
+**Title:** I built Muad'Dib (`muaddib-mcp` v1.0.0-rc.3) — a local-only, observe-only-by-default MCP wrapper for EVE Frontier's Ghost Protocol (13 read-only tools + opt-in confirmation-gated V2 actions)
 
 **Body:**
 
@@ -76,7 +76,7 @@ So I built **Muad'Dib (`muaddib-mcp`)**: *"It sees. It warns. It never flies you
 - **No retry nagging / kill-switch safe:** Clicking Deny in-game or hitting server-side `api_disabled` latches for the session with `retryable: false`. Revoke `muaddib` anytime in **Settings > GHOST PROTOCOL**.
 - **No fabricated game facts:** Cargo stacks marked `is_fuel: true` are never counted as crafting ingredients, `analyzed: 0` rocks report unscanned rather than inventing numbers, rock SNR bands stay labeled `uncertain`, and fuel endurance is explicitly marked `estimate`.
 
-### What's in `1.0.0-rc.2`
+### What's in `1.0.0-rc.3`
 
 - **13 strictly read-only MCP tools (default):** `get_ship_state`, `get_system_scan`, `get_inventory`, `get_schemas`, `get_objectives`, `analyze_material`, `get_status`, `plan_craft`, `plan_session`, `safe_to_log_off`, `advise`, `compare_materials`, and `plan_route`.
 - **Opt-in V2 design-gated action tools (`MUADDIB_ACTIONS=1`, OFF by default, unregistered when off):** Uses a **separate** `muaddib-actions` pairing (`industry` and/or `ship` scopes only — never `wallet`, `combat`, `fleet`, `social`, or `build`), defaults to dry-run previews until `confirm: true` is passed, checks code-enforced safety stops (`overheat`, `low_hull` `< 50%`, configurable `MUADDIB_FUEL_RESERVE_MIN` default `30m`, and `hostile_lock` / `under_attack` via live-confirmed `list_targets.attacking_me`), locks mutations to a frozen 5-tool `ACTION_ALLOWLIST`, and permanently bans `self_destruct`, `jettison`, `delete_crown`, and `sever_connection`. Includes `craft` (sequential one-job-at-a-time execution, fuel stacks excluded), `raise_shield` (via `ship` scope or honest `capability_unavailable` without UI hacks), and `mine` (strictly **preview-only** because beam-collision and turret-heat stops cannot be observed inside the frozen 19-tool read-only allowlist).
@@ -108,7 +108,7 @@ node dist/index.js doctor
 
 ### Honest Status / Known Gaps
 
-This is a release candidate (`1.0.0-rc.2`, 59 passing unit + conformance tests). Read-only core shapes plus `list_targets` (`attacking_me` / `targeted_by`) have been verified live against the game client; boarded-ship live preview checks of fitted Displacement Shield `can_activate`/`power_switch` flags, online facility `preview_recipe`/`start_job` payloads, and scanned-rock `materials[].variant` bands remain pending a boarded-ship session with online facilities (all three V2 previews cleanly returned `capability_unavailable` under live `no_ship` and passed full offline `--mock` dry-runs). Automated mining (`mine`) is intentionally preview-only rather than weakening the read-only allowlist.
+This is a release candidate (`1.0.0-rc.3`, 59 passing unit + conformance tests). Read-only core shapes plus `list_targets` (`attacking_me` / `targeted_by`) have been verified live against the game client; boarded-ship live preview checks of fitted Displacement Shield `can_activate`/`power_switch` flags, online facility `preview_recipe`/`start_job` payloads, and scanned-rock `materials[].variant` bands remain pending a boarded-ship session with online facilities (all three V2 previews cleanly returned `capability_unavailable` under live `no_ship` and passed full offline `--mock` dry-runs). Automated mining (`mine`) is intentionally preview-only rather than weakening the read-only allowlist.
 
 Repo: `<REPO_URL>` | npm (upcoming): `<NPM_URL>`
 
@@ -116,7 +116,7 @@ Repo: `<REPO_URL>` | npm (upcoming): `<NPM_URL>`
 
 ## 3. Discord Message
 
-Hey folks — sharing **Muad'Dib (`muaddib-mcp` v1.0.0-rc.2)**, a local-only, free (MIT), observe-only-by-default MCP wrapper over EVE Frontier's official Ghost Protocol client (`ghostprotocol.exe`).
+Hey folks — sharing **Muad'Dib (`muaddib-mcp` v1.0.0-rc.3)**, a local-only, free (MIT), observe-only-by-default MCP wrapper over EVE Frontier's official Ghost Protocol client (`ghostprotocol.exe`).
 
 > *It sees. It warns. It never flies your ship.*
 
