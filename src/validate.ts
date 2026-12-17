@@ -219,9 +219,44 @@ const EXPECTED_READ_TOOL_KEYS: Readonly<Record<string, readonly string[]>> = {
     "journal_patterns",
     "history_7d",
     "anomalies",
+    "risk_forecast",
     "talking_points",
   ],
   track_goals: ["mode", "journal_enabled", "total_goals", "goals", "note"],
+  risk_forecast: [
+    "score",
+    "band",
+    "confidence",
+    "headline",
+    "what_kills_you_first",
+    "mitigations",
+    "missing_telemetry",
+  ],
+  loot_triage: [
+    "executed",
+    "suggestion_only",
+    "cargo_threshold_percent",
+    "over_threshold",
+    "fuel_stacks_protected",
+    "ranked_stacks",
+    "jettison_candidates",
+  ],
+  recipe_roi: [
+    "top_n",
+    "total_evaluated",
+    "fuel_excluded",
+    "recommendations",
+    "score_source",
+  ],
+  return_trip: [
+    "can_i_make_one_more_run",
+    "headline",
+    "assumptions",
+    "margins",
+    "blocking_factors",
+    "caution_factors",
+    "checklist",
+  ],
 };
 
 const FORBIDDEN_OUTPUT_KEYS = new Set([
@@ -512,6 +547,10 @@ export async function runValidate(
       },
       { name: "get_briefing", getArgs: () => ({}) },
       { name: "track_goals", getArgs: () => ({}) },
+      { name: "risk_forecast", getArgs: () => ({}) },
+      { name: "loot_triage", getArgs: () => ({ cargo_threshold_percent: 85 }) },
+      { name: "recipe_roi", getArgs: () => ({ top_n: 5, max_missing: 2 }) },
+      { name: "return_trip", getArgs: () => ({ run_minutes: 30 }) },
     ];
 
     // Append any registered read-only tool not explicitly listed above so none are missed.

@@ -24,6 +24,12 @@ import {
   composeSafeToLogOff,
 } from "./logoff.js";
 import { type SessionPlan, composeSessionPlan } from "./planner.js";
+import {
+  type RiskBand,
+  type RiskConfidence,
+  type RiskForecastResult,
+  evaluateRiskForecast,
+} from "./risk.js";
 import { type StatusBriefing, composeStatus } from "./status.js";
 
 export interface BriefingJournalPattern {
@@ -78,6 +84,14 @@ export interface DailyBriefing {
   };
   history_7d: SevenDayHistorySummary;
   anomalies: AnomalyDetectionReport;
+  risk_forecast: {
+    score: number;
+    band: RiskBand;
+    confidence: RiskConfidence;
+    headline: string;
+    top_hazard: string | null;
+    missing_telemetry: string[];
+  };
   talking_points: string[];
 }
 
@@ -134,6 +148,7 @@ export function evaluateBriefing(input: {
   advice: AdviceResult;
   journalEnabled: boolean;
   journalEntries?: JournalEntry[];
+  riskForecast?: RiskForecastResult | null;
   now?: Date;
   goal?: string;
 }): DailyBriefing {
@@ -144,6 +159,7 @@ export function evaluateBriefing(input: {
     advice,
     journalEnabled,
     journalEntries = [],
+    riskForecast: providedRisk,
     now,
     goal,
   } = input;
@@ -235,6 +251,21 @@ export function evaluateBriefing(input: {
     },
   );
 
+  const riskForecast =
+    providedRisk ??
+    evaluateRiskForecast({
+      ship: {
+        hull_percent: status.ship.hull_percent,
+        fuel: status.ship.fuel,
+        cargo: status.ship.cargo,
+        displacement_shield: status.ship.displacement_shield,
+        temperature: status.ship.temperature,
+      },
+      targets: null,
+      recurringTrends: history7d.recurring_alerts,
+      journalEnabled,
+    });
+
   const criticalAlerts = urgentAlerts.filter((a) => a.severity === "critical");
   const warningAlerts = urgentAlerts.filter((a) => a.severity === "warning");
 
@@ -276,6 +307,7 @@ export function evaluateBriefing(input: {
       `Priority ${urgentAlerts[0].severity}: ${urgentAlerts[0].action}`,
     );
   }
+  talkingPoints.push(riskForecast.headline);
   if (nextSteps.length > 0) {
     talkingPoints.push(
       `Top objective (${nextSteps[0].objective}, ${nextSteps[0].progress}): ${nextSteps[0].next_step}.`,
@@ -320,6 +352,14 @@ export function evaluateBriefing(input: {
     },
     history_7d: history7d,
     anomalies,
+    risk_forecast: {
+      score: riskForecast.score,
+      band: riskForecast.band,
+      confidence: riskForecast.confidence,
+      headline: riskForecast.headline,
+      top_hazard: riskForecast.what_kills_you_first[0]?.hazard ?? null,
+      missing_telemetry: riskForecast.missing_telemetry,
+    },
     talking_points: talkingPoints.slice(0, 5),
   });
 }
@@ -339,6 +379,19 @@ export async function composeBriefing(
     bridge.request<AdviceObjectivesInput>("objectives"),
   ]);
 
+  let targets: { attacking_me?: unknown[]; targeted_by?: unknown[] } | null =
+    null;
+  if (typeof bridge.callAllowlistedDownstream === "function") {
+    try {
+      targets = await bridge.callAllowlistedDownstream<{
+        attacking_me?: unknown[];
+        targeted_by?: unknown[];
+      }>("list_targets");
+    } catch {
+      targets = null;
+    }
+  }
+
   const sessionPlan: SessionPlan | null = trimmedGoal
     ? await composeSessionPlan(bridge, trimmedGoal)
     : null;
@@ -354,6 +407,24 @@ export async function composeBriefing(
   }
 
   const nowDate = nowFn();
+  const historyPreview = analyzeSevenDayHistory(
+    journalEnabled ? journalEntries : [],
+    [],
+    { enabled: journalEnabled, now: nowDate },
+  );
+  const riskForecast = evaluateRiskForecast({
+    ship: {
+      hull_percent: status.ship.hull_percent,
+      fuel: status.ship.fuel,
+      cargo: status.ship.cargo,
+      displacement_shield: status.ship.displacement_shield,
+      temperature: status.ship.temperature,
+    },
+    targets,
+    recurringTrends: historyPreview.recurring_alerts,
+    journalEnabled,
+  });
+
   const advice = evaluateAdvice({
     status,
     logoff,
@@ -361,6 +432,7 @@ export async function composeBriefing(
     sessionPlan,
     journalEntries,
     journalEnabled,
+    riskForecast,
     now: nowDate,
     goal: trimmedGoal || undefined,
   });
@@ -372,6 +444,7 @@ export async function composeBriefing(
     advice,
     journalEnabled,
     journalEntries,
+    riskForecast,
     now: nowDate,
     goal: trimmedGoal || undefined,
   });

@@ -32,7 +32,7 @@ This checklist covers taking Muad'Dib from a verified local repository to a live
 ### Repository Description Draft
 
 ```text
-It sees. It warns. It never flies your ship. Local-only, observe-only-by-default MCP server over EVE Frontier's Ghost Protocol (15 read-only tools, frozen allowlists, optional confirmation-gated V2 actions).
+It sees. It warns. It never flies your ship. Local-only, observe-only-by-default MCP server over EVE Frontier's Ghost Protocol (19 read-only tools, frozen allowlists, optional confirmation-gated V2 actions).
 ```
 
 ### GitHub Topics Draft
@@ -57,7 +57,7 @@ Verify [`.gitignore`](../.gitignore) excludes `node_modules/`, `dist/`, `.env*`,
 ```text
 feat: initial Muad'Dib (muaddib-mcp) v1.0.0-rc.3 release candidate
 
-- 15 strictly read-only MCP tools over EVE Frontier's local Ghost Protocol
+- 19 strictly read-only MCP tools over EVE Frontier's local Ghost Protocol
   client (muaddib pairing, --scopes observe, frozen 19-tool allowlist,
   recursive sanitization of coordinates/identity/other-player data)
 - 4 MCP prompts, 3 read-only MCP resources, and local CLI helpers
@@ -70,7 +70,7 @@ feat: initial Muad'Dib (muaddib-mcp) v1.0.0-rc.3 release candidate
   separate muaddib-actions pairing: dry-run confirm gate, code safety stops,
   frozen 5-tool ACTION_ALLOWLIST, permanent destructive bans, craft + raise_shield
   with honest capability_unavailable fallback, and preview-only mine
-- Full unit + trust conformance test suite (67 tests) and release preflight
+- Full unit + trust conformance test suite (72 tests) and release preflight
 ```
 
 ```bash
@@ -162,5 +162,5 @@ npx -y muaddib-mcp journal --off
 
 Confirm:
 - `npx -y muaddib-mcp doctor` runs all 4 checks in order and reports `[INFO] Local journal: disabled (default; set MUADDIB_JOURNAL=1 to opt in)`.
-- `npx -y muaddib-mcp validate --mock` passes `15/15` read-only tools and `7/7` downstream shapes with exit code `0`.
-- `npx -y muaddib-mcp --mock` initializes cleanly over stdio and lists all 15 read-only tools, 4 prompts, and 3 resources.
+- `npx -y muaddib-mcp validate --mock` passes `19/19` read-only tools and `7/7` downstream shapes with exit code `0`.
+- `npx -y muaddib-mcp --mock` initializes cleanly over stdio and lists all 19 read-only tools, 4 prompts, and 3 resources.

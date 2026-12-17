@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Navigator intelligence tools (4 new read-only tools, bringing the surface to 19 read-only tools, conformance-tested):**
+  - `risk_forecast` (`src/risk.ts`): deterministic `0–100` session risk score (`low` / `moderate` / `high` / `critical`) using documented `RISK_WEIGHTS` across hostiles (`list_targets` counts only), heat, fuel runway, hull integrity, cargo fill, and opt-in 7-day journal trends; outputs ranked `what_kills_you_first` (citing exact data and `estimate`-labeled time-to-critical), deduplicated `mitigations`, explicit `missing_telemetry`, and signal-coverage `confidence` (`high` / `medium` / `low`).
+  - `loot_triage` (`src/triage.ts`): suggestion-only (`executed: false`, `suggestion_only: true` always) cargo ranker ordering non-fuel stacks by value density per `m³` (Digital Chemistry richness, objective relevance, recipe input scarcity); suggests lowest-density jettison candidates with cumulative freed volume when cargo exceeds `cargo_threshold_percent` (default `85%`), while strictly protecting `is_fuel: true` stacks.
+  - `recipe_roi` (`src/roi.ts`): ranks craftable and near-miss schemas across facilities by `value_score / scarcity_score` (objective relevance, downstream recipe usage count vs missing count and rare/trait properties), strictly excluding `is_fuel: true` cargo and returning `top_n` with full breakdowns.
+  - `return_trip` (`src/return-trip.ts`): read-only `can_i_make_one_more_run` (`go` | `caution` | `return_now`) evaluator across fuel runway, cargo headroom, post-run displacement shield fuel endurance (`estimate`), heat state, hull integrity, and hostile presence, showing exact margins, `estimate`-labeled assumptions, missing telemetry, and a checklist.
+
+### Changed
+
+- **Wired `risk_forecast` into `advise` and `get_briefing` (`src/advise.ts`, `src/briefing.ts`):** `advise` attaches the `risk_forecast` summary and promotes hostile locks/attacks and high/critical risk bands to the top of `actions[]`; `get_briefing` includes `risk_forecast` and surfaces its headline in `talking_points`.
+- **Updated `validate`, `muaddib://tools`, and conformance suite (`src/validate.ts`, `src/resources.ts`, `src/conformance.test.ts`):** Extended boarded-ship validation, tool catalog metadata, and read-only annotation assertions to all 19 read-only tools over the unchanged frozen 19-tool `DOWNSTREAM_ALLOWLIST`.
+
 ## [1.0.0-rc.3] - 2026-12-17
 
 Release candidate 3 adds the boarded-ship validation harness (`validate`), 30-second daily briefing (`get_briefing`), opt-in goal tracking (`track_goals`), 7-day local journal analytics and deterministic anomaly detection, i18n-ready CLI strings, the ecosystem pack (3 example plugins, standalone Discord bridge, offline SVG dashboard), and npm / MCP Registry distribution readiness (`io.github.bonesy512/muaddib-mcp`). Not published to npm yet.

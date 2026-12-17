@@ -89,8 +89,8 @@ node dist/index.js validate --json
 ### Expected Output
 
 - Exit code `0`.
-- `Validation PASSED: 15/15 read-only tools and 7/7 downstream shapes OK.`
-- All 15 read-only tools report `[PASS]` with non-empty `keys: [...]` and zero forbidden key leaks (`ship_name`, `position`, `x`, `y`, `z`, `owner`, `marker`).
+- `Validation PASSED: 19/19 read-only tools and 7/7 downstream shapes OK.`
+- All 19 read-only tools report `[PASS]` with non-empty `keys: [...]` and zero forbidden key leaks (`ship_name`, `position`, `x`, `y`, `z`, `owner`, `marker`).
 - All 7 downstream shapes (`get_vitals`, `get_temperature`, `list_modules`, `list_industry`, `list_cargo`, `list_targets`, `list_objectives`) match [official-tools.md](./official-tools.md) required keys. Any `[DRIFT]` line noting brand-new upstream fields is informational and worth documenting.
 
 ### What to Capture on Failure
@@ -109,7 +109,7 @@ Invoke `get_briefing` with `{}` from your MCP client (with `MUADDIB_ACTIONS` uns
 
 ### Expected Output
 
-- Returns a concise JSON object with `narration_seconds_target: 30`, `headline`, `ship_snapshot` (accurate `hull_percent`, `fuel_hours_estimate` with `fuel_source: "estimate"`, `cargo_fill_percent`, `internal_k`, `logoff_verdict`), `urgent_alerts`, `top_actions`, `objectives_summary`, `near_miss_crafting` (fuel stacks excluded), `history_7d`, `anomalies`, and `talking_points` (3–5 sentences).
+- Returns a concise JSON object with `narration_seconds_target: 30`, `headline`, `risk_forecast` (`score`, `band`, `confidence`, `headline`, `top_threat`), `ship_snapshot` (accurate `hull_percent`, `fuel_hours_estimate` with `fuel_source: "estimate"`, `cargo_fill_percent`, `internal_k`, `logoff_verdict`), `urgent_alerts`, `top_actions`, `objectives_summary`, `near_miss_crafting` (fuel stacks excluded), `history_7d`, `anomalies`, and `talking_points` (3–6 sentences).
 - With `<3` recorded journal sessions, `anomalies.status` is `"quiet"` with an explicit insufficient-history message.
 - Zero `ship_name`, coordinate, or other-player keys appear anywhere in the response.
 
@@ -222,7 +222,7 @@ Let `watch` run for **5 minutes** (~20 polls), then press **`Ctrl+C`**.
 
 - [ ] Step 1: Read-only `muaddib` (`--scopes observe`) paired cleanly
 - [ ] Step 2: `doctor` passed 4/4 checks (`exit 0`)
-- [ ] Step 3: `validate` passed 15/15 read-only tools & 7/7 downstream shapes (`exit 0`)
+- [ ] Step 3: `validate` passed 19/19 read-only tools & 7/7 downstream shapes (`exit 0`)
 - [ ] Step 4: `get_briefing` returned accurate 30s briefing with zero leaked fields
 - [ ] Step 5: `craft` dry-run verified + 1 small confirmed craft succeeded with zero fuel consumed (`preview_recipe` live shape noted)
 - [ ] Step 6: `raise_shield` dry-run verified and live Displacement Shield module flags recorded in [V2-ACTIONS.md](./V2-ACTIONS.md)

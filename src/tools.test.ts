@@ -66,7 +66,11 @@ import {
 } from "./plugin.js";
 import { PROMPT_NAMES, registerPrompts } from "./prompts.js";
 import { RESOURCE_URIS, registerResources } from "./resources.js";
+import { evaluateReturnTrip } from "./return-trip.js";
+import { evaluateRiskForecast } from "./risk.js";
+import { evaluateRecipeRoi } from "./roi.js";
 import { evaluateRoutePlan } from "./route.js";
+import { evaluateLootTriage } from "./triage.js";
 import {
   SUPPORTED_SETUP_CLIENTS,
   buildClientConfigJson,
@@ -224,7 +228,7 @@ async function createMockDownstreamHarness(
 }
 
 describe("ghost-protocol-mcp tools (MockBridge)", () => {
-  it("registers all fifteen read-only tools against MockBridge with unchanged existing schemas", async () => {
+  it("registers all nineteen read-only tools against MockBridge with unchanged existing schemas", async () => {
     const { client, close } = await createTestClient(new MockBridge());
     try {
       const { tools } = await client.listTools();
@@ -246,6 +250,10 @@ describe("ghost-protocol-mcp tools (MockBridge)", () => {
           "plan_route",
           "get_briefing",
           "track_goals",
+          "risk_forecast",
+          "loot_triage",
+          "recipe_roi",
+          "return_trip",
         ],
       );
       for (const name of [
@@ -3812,7 +3820,7 @@ describe("v0.4 MCP prompts, resources, and local journal", () => {
         resources: string[];
         downstream_allowlist_count: number;
       };
-      assert.equal(toolsJson.tool_count, 15);
+      assert.equal(toolsJson.tool_count, 19);
       assert.equal(toolsJson.prompts.length, 4);
       assert.equal(toolsJson.resources.length, 3);
       assert.equal(toolsJson.downstream_allowlist_count, DOWNSTREAM_ALLOWLIST.length);
@@ -5622,7 +5630,7 @@ describe("Muad'Dib V2 action tools (design-gated & safety-first)", () => {
     await clientOff.connect(cT);
     try {
       const { tools } = await clientOff.listTools();
-      assert.equal(tools.length, 15, "Only the 15 read-only tools exist when MUADDIB_ACTIONS is off");
+      assert.equal(tools.length, 19, "Only the 19 read-only tools exist when MUADDIB_ACTIONS is off");
       for (const actionName of ["craft", "raise_shield", "mine"]) {
         assert.equal(
           tools.some((t) => t.name === actionName),
@@ -6496,7 +6504,7 @@ describe("Muad'Dib V2 action tools (design-gated & safety-first)", () => {
 });
 
 describe("Muad'Dib sprint: validate harness, get_briefing, and i18n strings", () => {
-  it("validate --mock runs all 15 read-only tools once, checks downstream shapes, and passes cleanly", async () => {
+  it("validate --mock runs all 19 read-only tools once, checks downstream shapes, and passes cleanly", async () => {
     assert.deepEqual(parseValidateArgs([]), { mock: false, json: false });
     assert.deepEqual(parseValidateArgs(["--mock", "--json"]), {
       mock: true,
@@ -6507,7 +6515,7 @@ describe("Muad'Dib sprint: validate harness, get_briefing, and i18n strings", ()
     assert.equal(report.ok, true);
     assert.equal(report.mode, "mock");
     assert.equal(report.connect_error, null);
-    assert.equal(report.tools.length, 15);
+    assert.equal(report.tools.length, 19);
     assert.equal(
       report.tools.every((t) => t.passed && t.forbidden_keys_found.length === 0),
       true,
@@ -6526,7 +6534,11 @@ describe("Muad'Dib sprint: validate harness, get_briefing, and i18n strings", ()
     assert.match(formatted, /Muad'Dib Validate — Boarded-Ship Checklist \(mode: mock\)/);
     assert.match(formatted, /\[PASS\] get_briefing/);
     assert.match(formatted, /\[PASS\] track_goals/);
-    assert.match(formatted, /Validation PASSED: 15\/15 read-only tools/);
+    assert.match(formatted, /\[PASS\] risk_forecast/);
+    assert.match(formatted, /\[PASS\] loot_triage/);
+    assert.match(formatted, /\[PASS\] recipe_roi/);
+    assert.match(formatted, /\[PASS\] return_trip/);
+    assert.match(formatted, /Validation PASSED: 19\/19 read-only tools/);
   });
 
   it("validate detects breaking missing downstream keys (ok: false) and informational new keys ([DRIFT])", async () => {
@@ -7322,6 +7334,401 @@ describe("Muad'Dib intelligence + ecosystem stride", () => {
       await client.close();
       await server.close();
       fs.rmSync(tmpPluginsDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Muad'Dib navigator intelligence stride (risk_forecast, loot_triage, recipe_roi, return_trip)", () => {
+  it("risk_forecast classifies all 4 bands, ranks what_kills_you_first, and reports missing telemetry & confidence honestly", () => {
+    // 1. Low band (full telemetry observed -> high confidence)
+    const low = evaluateRiskForecast({
+      ship: {
+        hull_percent: 100,
+        fuel: { current: 500, capacity: 600, estimated_minutes_remaining: 360 },
+        cargo: { used_m3: 20, capacity_m3: 60 },
+        temperature: { internal_k: 310, overheat_at_k: 500, state: "nominal" },
+      },
+      targets: { attacking_me: [], targeted_by: [] },
+      recurringTrends: [],
+      journalEnabled: true,
+    });
+    assert.equal(low.band, "low");
+    assert.equal(low.score, 0);
+    assert.equal(low.confidence, "high");
+    assert.deepEqual(low.missing_telemetry, []);
+    assert.deepEqual(low.what_kills_you_first, []);
+
+    // 2. Moderate band (heat >= 85% + fuel < 60m -> 12 + 14 = 26)
+    const mod = evaluateRiskForecast({
+      ship: {
+        hull_percent: 100,
+        fuel: { current: 90, capacity: 600, estimated_minutes_remaining: 45 },
+        cargo: { used_m3: 10, capacity_m3: 60 },
+        temperature: { internal_k: 440, overheat_at_k: 500, state: "nominal" },
+      },
+      targets: { attacking_me: [], targeted_by: [] },
+      journalEnabled: false,
+    });
+    assert.equal(mod.band, "moderate");
+    assert.equal(mod.score, 26);
+    assert.deepEqual(
+      mod.what_kills_you_first.map((h) => h.hazard),
+      ["fuel", "heat"],
+    );
+    assert.equal(mod.what_kills_you_first[0].time_source, "estimate");
+
+    // 3. High band (overheat 20 + low fuel <30m 20 + hull <50% 12 = 52)
+    const high = evaluateRiskForecast({
+      ship: {
+        hull_percent: 42,
+        fuel: { current: 30, capacity: 600, estimated_minutes_remaining: 20 },
+        cargo: { used_m3: 20, capacity_m3: 60 },
+        temperature: { internal_k: 530, overheat_at_k: 500, state: "overheated" },
+      },
+      targets: { attacking_me: [], targeted_by: [] },
+      journalEnabled: false,
+    });
+    assert.equal(high.band, "high");
+    assert.equal(high.score, 52);
+
+    // 4. Critical band (under attack 30 + critical heat 25 + fuel depleted 22 + hull <25% 15 = 92)
+    const crit = evaluateRiskForecast({
+      ship: {
+        hull_percent: 20,
+        fuel: { current: 0, capacity: 600, estimated_minutes_remaining: 0 },
+        cargo: { used_m3: 59, capacity_m3: 60 },
+        temperature: { internal_k: 1550, overheat_at_k: 500, state: "critical" },
+      },
+      targets: { attacking_me: [9001], targeted_by: [9001] },
+      recurringTrends: [
+        {
+          code: "overheat",
+          count: 4,
+          first_half_count: 1,
+          second_half_count: 3,
+          trend: "increasing",
+          trend_source: "estimate",
+          latest_timestamp: "2026-12-17T10:00:00.000Z",
+        },
+      ],
+      journalEnabled: true,
+    });
+    assert.equal(crit.band, "critical");
+    assert.ok(crit.score >= 75);
+    assert.equal(crit.what_kills_you_first[0].hazard, "hostiles");
+    assert.equal(crit.what_kills_you_first[0].time_source, "immediate");
+    assert.equal(crit.what_kills_you_first[1].hazard, "heat");
+    assert.ok(crit.mitigations.length >= 3);
+
+    // 5. Missing telemetry honesty -> low confidence & explicit missing list
+    const sparse = evaluateRiskForecast({
+      ship: { hull_percent: 80 },
+      targets: null,
+      journalEnabled: false,
+    });
+    assert.equal(sparse.confidence, "low");
+    assert.ok(sparse.missing_telemetry.some((m) => m.includes("list_targets")));
+    assert.ok(sparse.missing_telemetry.some((m) => m.includes("temperature")));
+    assert.ok(sparse.missing_telemetry.some((m) => m.includes("fuel_minutes_left")));
+    assert.ok(sparse.missing_telemetry.some((m) => m.includes("cargo_capacity")));
+  });
+
+  it("loot_triage ranks by value density per m3, protects fuel stacks unconditionally, and returns executed:false", () => {
+    const triage = evaluateLootTriage({
+      cargoUsedM3: 94,
+      cargoCapacityM3: 100,
+      thresholdPercent: 85,
+      objectives: [
+        {
+          title: "Shelter",
+          done: false,
+          steps: [{ label: "Collect C-Salt", done: false }],
+        },
+      ],
+      schemas: [
+        {
+          name: "Shield Core",
+          missing: [{ name: "Rare Alloy" }],
+        },
+      ],
+      stacks: [
+        // Fuel stack MUST NEVER appear in ranked_stacks or jettison_candidates!
+        { name: "Crude Fuel", quantity: 500, unit: "kg", volume_m3: 30, is_fuel: true },
+        // High chemistry + active objective + tiny volume -> top density
+        {
+          name: "C-Salt",
+          quantity: 5,
+          unit: "kg",
+          volume_m3: 2,
+          is_fuel: false,
+          properties: [{ name: "entanglement", value_per_unit: 3 }],
+        },
+        // Needed by near-miss schema + small volume -> mid density
+        { name: "Rare Alloy", quantity: 10, unit: "kg", volume_m3: 4, is_fuel: false },
+        // Heavy bulky junk with zero properties/objectives/recipes -> lowest density (first jettison candidate)
+        { name: "Bulky Slag", quantity: 100, unit: "kg", volume_m3: 15, is_fuel: false },
+        // Second bulky low-value stack
+        { name: "Scrap Metal", quantity: 40, unit: "kg", volume_m3: 8, is_fuel: false },
+      ],
+    });
+
+    assert.equal(triage.executed, false);
+    assert.equal(triage.suggestion_only, true);
+    assert.equal(triage.over_threshold, true);
+    assert.equal(triage.fuel_stacks_protected, 1);
+    assert.equal(triage.fuel_volume_protected_m3, 30);
+
+    // Fuel excluded from both ranked_stacks and jettison_candidates
+    assert.equal(triage.ranked_stacks.some((s) => s.name === "Crude Fuel"), false);
+    assert.equal(triage.jettison_candidates.some((c) => c.name === "Crude Fuel"), false);
+
+    // Highest density kept first: C-Salt > Rare Alloy > Scrap Metal > Bulky Slag
+    assert.deepEqual(
+      triage.ranked_stacks.map((s) => s.name),
+      ["C-Salt", "Rare Alloy", "Scrap Metal", "Bulky Slag"],
+    );
+
+    // Need to free 9 m3 (94 -> 85): Bulky Slag alone (15 m3, lowest density) frees enough!
+    assert.equal(triage.jettison_candidates.length, 1);
+    assert.equal(triage.jettison_candidates[0].name, "Bulky Slag");
+    assert.equal(triage.total_freed_m3, 15);
+    assert.equal(triage.projected_fill_percent, 79);
+
+    // Under threshold -> zero jettison candidates
+    const under = evaluateLootTriage({
+      cargoUsedM3: 50,
+      cargoCapacityM3: 100,
+      thresholdPercent: 85,
+      stacks: [{ name: "Bulky Slag", quantity: 100, volume_m3: 15, is_fuel: false }],
+    });
+    assert.equal(under.over_threshold, false);
+    assert.deepEqual(under.jettison_candidates, []);
+    assert.equal(under.executed, false);
+  });
+
+  it("recipe_roi orders schemas by objective relevance + downstream usage vs input scarcity and flags near-misses", () => {
+    const roi = evaluateRecipeRoi({
+      topN: 3,
+      maxMissing: 2,
+      objectives: [
+        {
+          title: "Shelter",
+          done: false,
+          steps: [{ label: "Print Displacement Shield", done: false }],
+        },
+      ],
+      recipes: [
+        // Craftable now + feeds 2 downstream recipes -> very high ROI!
+        {
+          name: "Refine Alloy",
+          facility: "Emergency Processor",
+          kind: "refine",
+          output_names: ["Refined Alloy"],
+          inputs: [{ name: "Raw Ore", required: 50 }],
+          missing_inputs: [],
+        },
+        // Active objective match, craftable now -> highest ROI!
+        {
+          name: "Print Displacement Shield",
+          facility: "Emergency Printer",
+          kind: "print",
+          output_names: ["Displacement Shield"],
+          inputs: [{ name: "Refined Alloy", required: 10 }],
+          missing_inputs: [],
+        },
+        // Near-miss (2 missing + trait scarcity), no objective, no downstream -> lowest ROI
+        {
+          name: "Ornamental Plate",
+          facility: "Emergency Printer",
+          kind: "print",
+          output_names: ["Ornamental Plate"],
+          inputs: [
+            { name: "Refined Alloy", required: 5 },
+            { name: "Trait(exotic)", has_traits: true },
+          ],
+          missing_inputs: ["Refined Alloy", "Trait(exotic)"],
+        },
+        // Exceeds maxMissing=2 -> excluded
+        {
+          name: "Impossible Ship",
+          facility: "Emergency Printer",
+          kind: "print",
+          output_names: ["Impossible Ship"],
+          inputs: [],
+          missing_inputs: ["A", "B", "C"],
+        },
+      ],
+    });
+
+    assert.equal(roi.fuel_excluded, true);
+    assert.equal(roi.score_source, "estimate");
+    assert.equal(roi.total_evaluated, 3);
+    assert.deepEqual(
+      roi.recommendations.map((r) => r.name),
+      ["Print Displacement Shield", "Refine Alloy", "Ornamental Plate"],
+    );
+    assert.equal(roi.recommendations[0].craftable_now, true);
+    assert.equal(roi.recommendations[0].near_miss, false);
+    assert.equal(roi.recommendations[1].breakdown.downstream_usage_count, 2);
+    assert.equal(roi.recommendations[2].near_miss, true);
+    assert.equal(roi.recommendations[2].missing_count, 2);
+    assert.ok(
+      roi.recommendations[0].roi_score > roi.recommendations[1].roi_score &&
+        roi.recommendations[1].roi_score > roi.recommendations[2].roi_score,
+    );
+  });
+
+  it("return_trip produces accurate go / caution / return_now verdicts with margins, estimates, and missing telemetry honesty", () => {
+    // 1. GO: plenty of fuel, cargo headroom, cool, healthy hull, shield active >= 8h, no hostiles
+    const go = evaluateReturnTrip({
+      ship: {
+        hull_percent: 100,
+        fuel: { current: 550, capacity: 600, estimated_minutes_remaining: 600 }, // 10 h
+        cargo: { used_m3: 15, capacity_m3: 60 }, // 45 m3 free
+        displacement_shield: { fitted: true, active: true, fuel_hours_remaining: 10 },
+        temperature: { internal_k: 340, overheat_at_k: 500, state: "nominal" },
+      },
+      targets: { attacking_me: [], targeted_by: [] },
+      runMinutes: 30,
+      expectedCargoM3: 10,
+      offlineHours: 8,
+    });
+    assert.equal(go.can_i_make_one_more_run, "go");
+    assert.equal(go.assumptions.source, "estimate");
+    assert.equal(go.margins.fuel_margin_minutes, 540);
+    assert.equal(go.margins.cargo_margin_m3, 35);
+    assert.deepEqual(go.blocking_factors, []);
+    assert.deepEqual(go.missing_telemetry, []);
+
+    // 2. CAUTION: missing temperature & targets + post-run shield endurance < 8h
+    const caution = evaluateReturnTrip({
+      ship: {
+        hull_percent: 95,
+        fuel: { current: 240, capacity: 600, estimated_minutes_remaining: 240 }, // 4 h
+        cargo: { used_m3: 20, capacity_m3: 60 },
+        displacement_shield: { fitted: true, active: false, fuel_hours_remaining: 4 },
+        temperature: null,
+      },
+      targets: null,
+      runMinutes: 30,
+      expectedCargoM3: 10,
+      offlineHours: 8,
+    });
+    assert.equal(caution.can_i_make_one_more_run, "caution");
+    assert.ok(caution.caution_factors.length >= 2);
+    assert.ok(caution.missing_telemetry.some((m) => m.includes("temperature")));
+    assert.ok(caution.missing_telemetry.some((m) => m.includes("list_targets")));
+
+    // 3. RETURN_NOW: hostile lock OR overheated OR insufficient cargo/fuel
+    const returnNow = evaluateReturnTrip({
+      ship: {
+        hull_percent: 45,
+        fuel: { current: 40, capacity: 600, estimated_minutes_remaining: 35 },
+        cargo: { used_m3: 56, capacity_m3: 60 }, // only 4 m3 free < 10 m3 expected
+        displacement_shield: { fitted: true, active: false, fuel_hours_remaining: 0.6 },
+        temperature: { internal_k: 540, overheat_at_k: 500, state: "overheated" },
+      },
+      targets: { attacking_me: [], targeted_by: [888] },
+      runMinutes: 30,
+      expectedCargoM3: 10,
+    });
+    assert.equal(returnNow.can_i_make_one_more_run, "return_now");
+    assert.ok(returnNow.blocking_factors.length >= 4);
+    assert.match(returnNow.headline, /^RETURN NOW:/);
+  });
+
+  it("wires risk_forecast headline into both get_briefing and advise ranking (including hostile lock escalation)", async () => {
+    const harness = await createMockDownstreamHarness({
+      get_vitals: () => ({
+        payload: {
+          hull_hp: 2000,
+          hull_damage: 0,
+          fuel: 400,
+          fuel_capacity: 600,
+          fuel_burn_per_minute: 1.5,
+          fuel_minutes_left: 260,
+          cargo_used: 15,
+          cargo_capacity: 60,
+        },
+      }),
+      get_temperature: () => ({
+        payload: { internal: 340, external: 330, overheat_at: 500, state: "nominal" },
+      }),
+      list_targets: () => ({
+        payload: {
+          active: null,
+          attacking_me: [9001],
+          health: [],
+          locked: [],
+          locking: [],
+          targeted_by: [9001],
+        },
+      }),
+      list_modules: () => ({
+        payload: {
+          modules: [
+            {
+              module_id: 1,
+              type_name: "Displacement Shield",
+              online: true,
+              active: true,
+              can_activate: true,
+              power_switch: true,
+            },
+          ],
+        },
+      }),
+      get_ship_stats: () => ({ payload: { sections: [] } }),
+      list_sections: () => ({
+        payload: { section_count: 1, interior_modules: 1, exterior_modules: 0, exterior_limit: 2, sections: [] },
+      }),
+      list_objectives: () => ({ payload: { completed: 0, total: 0, objectives: [] } }),
+      list_industry: () => ({ payload: { modules: [] } }),
+      list_cargo: () => ({ payload: { containers: [], items: [] } }),
+    });
+
+    try {
+      const adviseRes = await harness.client.callTool({ name: "advise", arguments: {} });
+      assert.notEqual(adviseRes.isError, true);
+      const advice = JSON.parse(getTextContent(adviseRes)) as {
+        actions: Array<{ rank: number; severity: string; tool_hint: string; why: string }>;
+        risk_forecast: { score: number; band: string; headline: string; top_hazard: string };
+      };
+      assert.equal(advice.risk_forecast.top_hazard, "hostiles");
+      assert.match(advice.risk_forecast.headline, /Session risk/);
+      // Hostile attack from risk_forecast ranks #1 in advise!
+      assert.equal(advice.actions[0].rank, 1);
+      assert.equal(advice.actions[0].severity, "critical");
+      assert.equal(advice.actions[0].tool_hint, "risk_forecast");
+
+      const briefRes = await harness.client.callTool({ name: "get_briefing", arguments: {} });
+      assert.notEqual(briefRes.isError, true);
+      const briefing = JSON.parse(getTextContent(briefRes)) as {
+        risk_forecast: { score: number; band: string; headline: string; top_hazard: string };
+        talking_points: string[];
+      };
+      assert.equal(briefing.risk_forecast.top_hazard, "hostiles");
+      assert.ok(
+        briefing.talking_points.some((tp) => tp.includes(briefing.risk_forecast.headline)),
+      );
+
+      // Verify all four new tools obey allowlist over mocked downstream
+      for (const toolCall of [
+        { name: "risk_forecast", arguments: {} },
+        { name: "loot_triage", arguments: { cargo_threshold_percent: 85 } },
+        { name: "recipe_roi", arguments: { top_n: 5, max_missing: 2 } },
+        { name: "return_trip", arguments: { run_minutes: 30 } },
+      ]) {
+        const res = await harness.client.callTool(toolCall);
+        assert.notEqual(res.isError, true, toolCall.name);
+      }
+
+      assert.equal(
+        harness.calledTools.every((t) => isAllowedDownstreamTool(t)),
+        true,
+      );
+    } finally {
+      await harness.close();
     }
   });
 });

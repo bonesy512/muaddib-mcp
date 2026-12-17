@@ -1,6 +1,6 @@
 # Tool Reference
 
-Muad'Dib (`muaddib-mcp`) exposes **15 strictly read-only MCP tools** (six v1 tools, `get_status`, `plan_craft`, `plan_session`, `safe_to_log_off`, `advise`, `compare_materials`, `plan_route`, `get_briefing`, and `track_goals`), **4 MCP prompts**, and **3 read-only MCP resources**. Every tool is registered in [src/tools.ts](../src/tools.ts) with:
+Muad'Dib (`muaddib-mcp`) exposes **19 strictly read-only MCP tools** (six v1 tools, `get_status`, `plan_craft`, `plan_session`, `safe_to_log_off`, `advise`, `compare_materials`, `plan_route`, `get_briefing`, `track_goals`, `risk_forecast`, `loot_triage`, `recipe_roi`, and `return_trip`), **4 MCP prompts**, and **3 read-only MCP resources**. Every tool is registered in [src/tools.ts](../src/tools.ts) with:
 
 - `readOnlyHint: true`
 - `destructiveHint: false`
@@ -9,7 +9,7 @@ Muad'Dib (`muaddib-mcp`) exposes **15 strictly read-only MCP tools** (six v1 too
 
 Successful calls return both a pretty-printed JSON text block in `content[0].text` and the parsed object in `structuredContent`. All example responses below were captured verbatim from `node dist/index.js --mock`.
 
-> **Opt-in V2 Action Tools (`MUADDIB_ACTIONS=1`, default OFF):** When `MUADDIB_ACTIONS=1` is explicitly set, three additional confirmation-gated tools (`craft`, `raise_shield`, and preview-only `mine`) are registered over a separate `muaddib-actions` pairing. All 15 read-only tools and schemas below remain unchanged. See [V2-ACTIONS.md](./V2-ACTIONS.md) for v2 schemas, safety stops, and threat model.
+> **Opt-in V2 Action Tools (`MUADDIB_ACTIONS=1`, default OFF):** When `MUADDIB_ACTIONS=1` is explicitly set, three additional confirmation-gated tools (`craft`, `raise_shield`, and preview-only `mine`) are registered over a separate `muaddib-actions` pairing. All 19 read-only tools and schemas below remain unchanged. See [V2-ACTIONS.md](./V2-ACTIONS.md) for v2 schemas, safety stops, and threat model.
 
 ## Shared Error Contract
 
@@ -889,9 +889,9 @@ Pre-logoff safety evaluator ([src/logoff.ts](../src/logoff.ts)) assessing displa
 
 ## 11. `advise`
 
-Deterministic read-only rules engine ([src/advise.ts](../src/advise.ts)) composing `get_status`, `safe_to_log_off` (8h window), `get_objectives`, optional `plan_session(goal)`, and opt-in local journal alert history into ranked next actions. Priority order is enforced strictly in code: critical alerts first (overheat, fuel under 30 min, hull under 50%), then warnings and log-off risks (low fuel under 2h, cargo over 90%, shield endurance under 8h or shield inactive, plus recurring past `watch_alert` patterns when `MUADDIB_JOURNAL=1`), then crafting opportunities (goal plan steps and near-miss schemas missing 1–2 inputs), then active objective next steps. Every action traces directly to a returned datum—no game facts are invented.
+Deterministic read-only rules engine ([src/advise.ts](../src/advise.ts)) composing `get_status`, `safe_to_log_off` (8h window), `risk_forecast`, `get_objectives`, optional `plan_session(goal)`, and opt-in local journal alert history into ranked next actions. Priority order is enforced strictly in code: critical alerts and hostile/critical risk threats first (hostile lock/attack, overheat, fuel under 30 min, hull under 50%, critical `risk_forecast`), then warnings and log-off risks (high `risk_forecast`, low fuel under 2h, cargo over 90%, shield endurance under 8h or shield inactive, plus recurring past `watch_alert` patterns and anomalies when `MUADDIB_JOURNAL=1`), then crafting opportunities (goal plan steps and near-miss schemas missing 1–2 inputs), then active objective next steps. Every action traces directly to a returned datum—no game facts are invented.
 
-**Composes downstream (`observe`):** Same allowlisted tools as `get_status` + `safe_to_log_off` + `get_objectives` + optional `plan_session` (`get_vitals`, `list_modules`, `get_ship_stats`, `list_sections`, `get_temperature`, `list_objectives`, `list_industry`, `list_cargo`, `list_recipes`, `preview_recipe`).
+**Composes downstream (`observe`):** Same allowlisted tools as `get_status` + `safe_to_log_off` + `risk_forecast` + `get_objectives` + optional `plan_session` (`get_vitals`, `list_modules`, `get_ship_stats`, `list_sections`, `get_temperature`, `list_targets`, `list_objectives`, `list_industry`, `list_cargo`, `list_recipes`, `preview_recipe`).
 
 **Input Schema:**
 
@@ -910,6 +910,7 @@ Deterministic read-only rules engine ([src/advise.ts](../src/advise.ts)) composi
 **Output Shape:**
 
 - `goal?`: `string` (echoed when a non-empty `goal` was supplied)
+- `risk_forecast?`: `{ score, band ("low" | "moderate" | "high" | "critical"), confidence ("high" | "medium" | "low"), headline, top_threat (string | null) }`
 - `actions`: `[{ rank, severity ("critical" | "warning" | "opportunity" | "info"), action, why, tool_hint }]`
 - `summary`: `string` summarizing action counts and top priority
 
@@ -1146,9 +1147,9 @@ Read-only local system navigation advisor ([src/route.ts](../src/route.ts)) comp
 
 ## 14. `get_briefing`
 
-One-call daily briefing ([src/briefing.ts](../src/briefing.ts)) composing `advise`, active objectives, near-miss crafting schemas (fuel strictly excluded), and opt-in local journal `watch_alert` recurring patterns into a compact structured summary (`narration_seconds_target: 30`) that an AI assistant can narrate in 30 seconds. Every datum traces directly to telemetry, fuel hours remain explicitly labeled `estimate`, and zero forbidden identity or spatial keys are surfaced.
+One-call daily briefing ([src/briefing.ts](../src/briefing.ts)) composing `advise`, `risk_forecast` (headline and band), active objectives, near-miss crafting schemas (fuel strictly excluded), 7-day journal trends, and deterministic anomaly detection into a compact structured summary (`narration_seconds_target: 30`) that an AI assistant can narrate in 30 seconds. Every datum traces directly to telemetry, fuel hours remain explicitly labeled `estimate`, and zero forbidden identity or spatial keys are surfaced.
 
-**Composes downstream (`observe`):** `get_vitals`, `list_modules`, `get_ship_stats`, `list_sections`, `get_temperature`, `list_objectives`, `list_industry`, `list_cargo`, `list_recipes`, `preview_recipe`.
+**Composes downstream (`observe`):** `get_vitals`, `list_modules`, `get_ship_stats`, `list_sections`, `get_temperature`, `list_targets`, `list_objectives`, `list_industry`, `list_cargo`, `list_recipes`, `preview_recipe`.
 
 **Input Schema:**
 
@@ -1172,6 +1173,7 @@ One-call daily briefing ([src/briefing.ts](../src/briefing.ts)) composing `advis
 **Output Shape:**
 
 - `headline`: `string`, `narration_seconds_target`: `30`, `goal?`: `string`
+- `risk_forecast`: `{ score, band ("low" | "moderate" | "high" | "critical"), confidence ("high" | "medium" | "low"), headline, top_threat (string | null) }`
 - `ship_snapshot`: `{ hull_percent, fuel_hours_estimate, fuel_source ("estimate" | "unknown"), cargo_fill_percent, internal_k, temperature_state, shield_fitted, shield_active, logoff_verdict ("safe" | "risky" | "unsafe") }`
 - `urgent_alerts`: `[{ severity ("critical" | "warning"), action, why }]` (up to 4)
 - `top_actions`: `[{ rank, severity, action, tool_hint }]` (up to 4 from `advise`)
@@ -1304,6 +1306,409 @@ Read-only local goal tracker ([src/goals.ts](../src/goals.ts)) over the opt-in l
 
 ---
 
+## 16. `risk_forecast`
+
+Deterministic `0–100` session risk evaluator ([src/risk.ts](../src/risk.ts)) combining hostile presence (`list_targets` counts only—never player/ship IDs or coordinates), ship heat, fuel runway, hull integrity, cargo fill, and opt-in 7-day journal trends into a risk band (`low` `0–24`, `moderate` `25–49`, `high` `50–74`, `critical` `75–100`), a ranked `what_kills_you_first` list (each citing its exact datum and time-to-critical estimate labeled `estimate`), and actionable mitigations. Deterministic weights (`hostiles: 30`, `heat: 25`, `fuel: 22`, `hull: 15`, `cargo: 4`, `journal_trends: 4`) are documented in code. Quiet honesty: any unavailable telemetry is explicitly listed in `missing_telemetry`, and `score` is computed strictly from available signals with a `confidence` (`high` / `medium` / `low`) rating.
+
+**Composes downstream (`observe`):** `get_vitals`, `list_modules`, `get_ship_stats`, `list_sections`, `get_temperature`, `list_targets`.
+
+**Input Schema:**
+
+```json
+{
+  "type": "object",
+  "properties": {}
+}
+```
+
+**Output Shape:**
+
+- `score`: `number` (`0..100`), `band`: `"low" | "moderate" | "high" | "critical"`
+- `confidence`: `"high" | "medium" | "low"`, `confidence_note`: `string`
+- `observed_weight`: `number`, `max_weight`: `100`
+- `headline`: `string`
+- `what_kills_you_first`: `[{ rank, hazard ("hostiles" | "heat" | "fuel" | "hull" | "cargo" | "journal_trends"), points, max_points, datum, time_to_critical_estimate, time_source ("estimate" | "unknown"), mitigation }]`
+- `mitigations`: `string[]` (deduplicated)
+- `missing_telemetry`: `string[]`
+- `weights_used`: `{ hostiles, heat, fuel, hull, cargo, journal_trends }`
+
+**Example Call:**
+
+```json
+{
+  "name": "risk_forecast",
+  "arguments": {}
+}
+```
+
+**Example Response (`--mock`):**
+
+```json
+{
+  "score": 3,
+  "band": "low",
+  "confidence": "medium",
+  "confidence_note": "Score computed strictly from available signals (71/100 weight); missing: temperature (internal_k / state), journal_history (opt-in MUADDIB_JOURNAL=1 off).",
+  "observed_weight": 71,
+  "max_weight": 100,
+  "headline": "Session risk 3/100 (low, medium confidence) — top threat: Estimated fuel remaining: 200 min (3.3 h) [estimate].",
+  "what_kills_you_first": [
+    {
+      "rank": 1,
+      "hazard": "fuel",
+      "points": 3,
+      "max_points": 22,
+      "datum": "Estimated fuel remaining: 200 min (3.3 h) [estimate]",
+      "time_to_critical_estimate": "~3.3 h remaining at current burn [estimate]",
+      "time_source": "estimate",
+      "mitigation": "Top up Fuel Bays before extending the session."
+    }
+  ],
+  "mitigations": [
+    "Top up Fuel Bays before extending the session."
+  ],
+  "missing_telemetry": [
+    "temperature (internal_k / state)",
+    "journal_history (opt-in MUADDIB_JOURNAL=1 off)"
+  ],
+  "weights_used": {
+    "hostiles": 30,
+    "heat": 25,
+    "fuel": 22,
+    "hull": 15,
+    "cargo": 4,
+    "journal_trends": 4
+  }
+}
+```
+
+**Common Errors:** `no_ship`, `ship_not_loaded` (`capability_unavailable`), `not_connected`, `permission_denied`, `api_disabled`.
+
+---
+
+## 17. `loot_triage`
+
+Suggestion-only (`executed: false`, `suggestion_only: true` always) cargo value-density ranker ([src/triage.ts](../src/triage.ts)). Scores non-fuel cargo stacks by Digital Chemistry property richness, active objective relevance, and recipe input scarcity divided by stack volume (`m³`). When cargo fill exceeds `cargo_threshold_percent` (default `85`), suggests jettison candidates lowest value density first until projected fill drops back to or below threshold, reporting cumulative `total_freed_m3`. Cargo stacks marked `is_fuel: true` are **strictly protected** and never included in `ranked_stacks` or `jettison_candidates`.
+
+**Composes downstream (`observe`):** `get_vitals`, `list_modules`, `get_ship_stats`, `list_sections`, `get_temperature`, `list_cargo`, `show_info` (capped at 100 stacks), `list_objectives`, `list_industry`, `list_recipes`.
+
+**Input Schema:**
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "cargo_threshold_percent": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "maximum": 100,
+      "default": 85
+    }
+  },
+  "additionalProperties": false
+}
+```
+
+**Output Shape:**
+
+- `executed`: `false` (always), `suggestion_only`: `true` (always)
+- `cargo_threshold_percent`, `cargo_used_m3`, `cargo_capacity_m3`, `cargo_fill_percent`, `over_threshold`
+- `fuel_stacks_protected`: `number`, `fuel_volume_protected_m3`: `number`
+- `ranked_stacks`: `[{ rank, name, quantity, unit, volume_m3, volume_source ("cargo" | "estimated_from_quantity"), value_score, value_density_per_m3, breakdown: { chemistry_score, objective_relevance_score, recipe_scarcity_score }, properties, is_fuel: false }]`
+- `jettison_candidates`: `[{ name, quantity, unit, volume_m3, value_density_per_m3, cumulative_freed_m3, reason }]`
+- `total_freed_m3`: `number`, `projected_fill_percent`: `number | null`, `density_source`: `"estimate"`, `note`: `string`
+
+**Example Call:**
+
+```json
+{
+  "name": "loot_triage",
+  "arguments": {
+    "cargo_threshold_percent": 85
+  }
+}
+```
+
+**Example Response (`--mock`):**
+
+```json
+{
+  "executed": false,
+  "suggestion_only": true,
+  "cargo_threshold_percent": 85,
+  "cargo_used_m3": 18.4,
+  "cargo_capacity_m3": 60,
+  "cargo_fill_percent": 30.7,
+  "over_threshold": false,
+  "fuel_stacks_protected": 0,
+  "fuel_volume_protected_m3": 0,
+  "ranked_stacks": [
+    {
+      "rank": 1,
+      "name": "C-Salt",
+      "quantity": 9.2,
+      "unit": "kg",
+      "volume_m3": 4.6,
+      "volume_source": "cargo",
+      "value_score": 16,
+      "value_density_per_m3": 3.48,
+      "breakdown": {
+        "chemistry_score": 15,
+        "objective_relevance_score": 0,
+        "recipe_scarcity_score": 0
+      },
+      "properties": [
+        "entanglement"
+      ],
+      "is_fuel": false
+    },
+    {
+      "rank": 2,
+      "name": "Structural Plate",
+      "quantity": 740,
+      "unit": "count",
+      "volume_m3": 13.8,
+      "volume_source": "cargo",
+      "value_score": 1,
+      "value_density_per_m3": 0.07,
+      "breakdown": {
+        "chemistry_score": 0,
+        "objective_relevance_score": 0,
+        "recipe_scarcity_score": 0
+      },
+      "properties": [],
+      "is_fuel": false
+    }
+  ],
+  "jettison_candidates": [],
+  "total_freed_m3": 0,
+  "projected_fill_percent": 30.7,
+  "density_source": "estimate",
+  "note": "Cargo (30.7%) is within the 85% threshold; no jettison candidates suggested. 0 fuel stack(s) strictly protected. Suggestion only — Muad'Dib never jettisons cargo."
+}
+```
+
+**Common Errors:** `no_ship`, `ship_not_loaded` (`capability_unavailable`), `not_connected`, `permission_denied`, `api_disabled`.
+
+---
+
+## 18. `recipe_roi`
+
+Crafting ROI ranker ([src/roi.ts](../src/roi.ts)) ordering craftable and near-miss (`missing <= max_missing`) schemas across ship facilities by `roi_score = value_score / scarcity_score`. `value_score` weighs active objective relevance, downstream recipe usage count (intermediate materials that unlock further recipes), and base craft value; `scarcity_score` weighs missing input count, rare/trait qualifying inputs, and unknown input shapes. Fuel stacks (`is_fuel: true`) are strictly excluded when checking available cargo.
+
+**Composes downstream (`observe`):** `list_industry`, `list_recipes`, `list_cargo`, `list_objectives`.
+
+**Input Schema:**
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "top_n": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 25,
+      "default": 5
+    },
+    "max_missing": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 2
+    }
+  },
+  "additionalProperties": false
+}
+```
+
+**Output Shape:**
+
+- `top_n`, `max_missing`, `total_evaluated`, `fuel_excluded: true`, `score_source: "estimate"`
+- `recommendations`: `[{ rank, name, facility, facility_online, kind, craftable_now, near_miss, missing_count, missing_inputs, roi_score, breakdown: { value_score, objective_relevance, downstream_usage_count, downstream_usage_score, base_craft_value, scarcity_score, rare_property_inputs, unknown_shape_inputs }, why }]`
+- `note`: `string`
+
+**Example Call:**
+
+```json
+{
+  "name": "recipe_roi",
+  "arguments": {
+    "top_n": 5,
+    "max_missing": 2
+  }
+}
+```
+
+**Example Response (`--mock`):**
+
+```json
+{
+  "top_n": 5,
+  "max_missing": 2,
+  "total_evaluated": 2,
+  "fuel_excluded": true,
+  "score_source": "estimate",
+  "recommendations": [
+    {
+      "rank": 1,
+      "name": "Refine Alloy",
+      "facility": "Emergency Processor",
+      "facility_online": true,
+      "kind": "refine",
+      "craftable_now": false,
+      "near_miss": true,
+      "missing_count": 1,
+      "missing_inputs": [
+        "Raw Ore"
+      ],
+      "roi_score": 12,
+      "breakdown": {
+        "value_score": 30,
+        "objective_relevance": 0,
+        "downstream_usage_count": 1,
+        "downstream_usage_score": 20,
+        "base_craft_value": 10,
+        "scarcity_score": 2.5,
+        "rare_property_inputs": 0,
+        "unknown_shape_inputs": 0
+      },
+      "why": "feeds 1 downstream recipe(s) (+20); near-miss: missing 1 input(s) (Raw Ore)"
+    },
+    {
+      "rank": 2,
+      "name": "Mass Displacement Shield",
+      "facility": "Emergency Printer",
+      "facility_online": true,
+      "kind": "print",
+      "craftable_now": false,
+      "near_miss": true,
+      "missing_count": 1,
+      "missing_inputs": [
+        "Refined Alloy"
+      ],
+      "roi_score": 8.33,
+      "breakdown": {
+        "value_score": 25,
+        "objective_relevance": 10,
+        "downstream_usage_count": 0,
+        "downstream_usage_score": 0,
+        "base_craft_value": 15,
+        "scarcity_score": 3,
+        "rare_property_inputs": 1,
+        "unknown_shape_inputs": 0
+      },
+      "why": "matches objective \"Shelter\" (+10); near-miss: missing 1 input(s) (Refined Alloy); 1 rare/trait input(s)"
+    }
+  ],
+  "note": "Ranked top 2 of 2 schema(s) (missing <= 2) by value/scarcity ROI [estimate]. Cargo stacks marked is_fuel: true are strictly excluded."
+}
+```
+
+**Common Errors:** `no_ship`, `ship_not_loaded` (`capability_unavailable`), `not_connected`, `permission_denied`, `api_disabled`.
+
+---
+
+## 19. `return_trip`
+
+Read-only "can I make one more run?" decision tool ([src/return-trip.ts](../src/return-trip.ts)). Evaluates fuel runway vs `run_minutes` + return buffer (`fuel_reserve_minutes: 30`), cargo headroom vs `expected_cargo_m3`, post-run displacement shield fuel endurance vs `offline_hours`, heat state, hull integrity, and hostile target locks/attacks (`list_targets` counts only) into a clear verdict (`go` | `caution` | `return_now`), explicit numerical margins, assumptions labeled `estimate`, `missing_telemetry`, and an actionable checklist. Never invents missing telemetry—missing fuel or heat prevents a blind `go` verdict.
+
+**Composes downstream (`observe`):** `get_vitals`, `list_modules`, `get_ship_stats`, `list_sections`, `get_temperature`, `list_targets`.
+
+**Input Schema:**
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "run_minutes": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "default": 30
+    },
+    "expected_cargo_m3": {
+      "type": "number",
+      "minimum": 0,
+      "default": 10
+    },
+    "offline_hours": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "default": 8
+    }
+  },
+  "additionalProperties": false
+}
+```
+
+**Output Shape:**
+
+- `can_i_make_one_more_run`: `"go" | "caution" | "return_now"`
+- `headline`: `string`
+- `assumptions`: `{ run_minutes, expected_cargo_m3, fuel_reserve_minutes, offline_hours, source: "estimate", note }`
+- `margins`: `{ fuel_minutes_left, fuel_margin_minutes, fuel_source ("estimate" | "unknown"), cargo_free_m3, cargo_margin_m3, cargo_fill_percent, shield_hours_estimate, shield_margin_hours, shield_fitted, shield_active, heat_margin_k, temperature_state, hull_percent, locked_by_count, attacking_count }`
+- `blocking_factors`: `string[]`, `caution_factors`: `string[]`, `checklist`: `string[]`, `missing_telemetry`: `string[]`
+
+**Example Call:**
+
+```json
+{
+  "name": "return_trip",
+  "arguments": {
+    "run_minutes": 30,
+    "expected_cargo_m3": 10,
+    "offline_hours": 8
+  }
+}
+```
+
+**Example Response (`--mock`):**
+
+```json
+{
+  "can_i_make_one_more_run": "caution",
+  "headline": "CAUTION: One more ~30m run is possible with caveats — Temperature telemetry unavailable; verify HUD heat gauge manually.",
+  "assumptions": {
+    "run_minutes": 30,
+    "expected_cargo_m3": 10,
+    "fuel_reserve_minutes": 30,
+    "offline_hours": 8,
+    "source": "estimate",
+    "note": "Fuel runway, round-trip buffer, and post-run shield endurance are estimates from current burn rate; warping, combat, or activating extra modules increases burn."
+  },
+  "margins": {
+    "fuel_minutes_left": 200,
+    "fuel_margin_minutes": 140,
+    "fuel_source": "estimate",
+    "cargo_free_m3": 41.6,
+    "cargo_margin_m3": 31.6,
+    "cargo_fill_percent": 30.7,
+    "shield_hours_estimate": 2.8,
+    "shield_margin_hours": -5.2,
+    "shield_fitted": true,
+    "shield_active": false,
+    "heat_margin_k": null,
+    "temperature_state": null,
+    "hull_percent": 100,
+    "locked_by_count": 0,
+    "attacking_count": 0
+  },
+  "blocking_factors": [],
+  "caution_factors": [
+    "Temperature telemetry unavailable; verify HUD heat gauge manually.",
+    "Post-run shield fuel endurance (~2.8 h [estimate]) would fall below 8 h offline target; refuel or dock afterward."
+  ],
+  "checklist": [
+    "Refuel or dock after returning if logging off for 8 h."
+  ],
+  "missing_telemetry": [
+    "temperature (internal_k / state)"
+  ]
+}
+```
+
+**Common Errors:** `no_ship`, `ship_not_loaded` (`capability_unavailable`), `not_connected`, `permission_denied`, `api_disabled`.
+
+---
+
 ## MCP Prompts (v0.4)
 
 Registered in [src/prompts.ts](../src/prompts.ts) via `server.registerPrompt(...)`. Each prompt returns a single templated `user` message telling the AI which Muad'Dib read-only tools to invoke and enforcing our response discipline: active alerts and blockers first, never invent yields or telemetry, fuel (`is_fuel: true`) is never an ingredient, and strictly read-only behavior.
@@ -1324,5 +1729,5 @@ Registered in [src/resources.ts](../src/resources.ts) via `server.registerResour
 | URI | Downstream Calls | Contents |
 | --- | --- | --- |
 | `muaddib://status` | Allowlisted `get_status` read tools | Live sanitized `get_status` JSON briefing (in-code alerts, ship summary, top objectives, near-miss schemas). On bridge failure, returns `{ "error": { "code", "message", "retryable": false } }`. |
-| `muaddib://tools` | None (static metadata) | Full catalog of all 15 read-only tools, 4 prompts, 3 resources, and the 19-tool `DOWNSTREAM_ALLOWLIST`. |
+| `muaddib://tools` | None (static metadata) | Full catalog of all 19 read-only tools, 4 prompts, 3 resources, and the 19-tool `DOWNSTREAM_ALLOWLIST`. |
 | `muaddib://safety` | None (static metadata) | Summary of Muad'Dib's local-only, observe-only trust model, blocked command categories, sanitization rules, fuel/yield guarantees, and opt-in local journal policy (`MUADDIB_JOURNAL=1`, default off, `~/.muaddib/journal.jsonl`). |

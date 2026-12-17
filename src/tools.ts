@@ -23,8 +23,12 @@ import {
 import { composeSafeToLogOff } from "./logoff.js";
 import { composeCompareMaterials } from "./materials.js";
 import { composeSessionPlan, type CraftPlan } from "./planner.js";
+import { composeReturnTrip } from "./return-trip.js";
+import { composeRiskForecast } from "./risk.js";
+import { composeRecipeRoi } from "./roi.js";
 import { composeRoutePlan } from "./route.js";
 import { composeStatus } from "./status.js";
+import { composeLootTriage } from "./triage.js";
 
 export interface RegisterToolsOptions {
   journal?: JournalOptions;
@@ -46,7 +50,7 @@ const actionAnnotations = {
  * when `MUADDIB_ACTIONS=1` (or `options.enabled === true`).
  *
  * When disabled (the default), NO action tools are registered at all, leaving
- * the read-only 15-tool surface completely untouched.
+ * the read-only 19-tool surface completely untouched.
  */
 export function registerActionTools(
   server: any,
@@ -505,6 +509,114 @@ export function registerTools(
       try {
         return ok(
           await composeTrackGoals(bridge, goal, { journal: options.journal }),
+        );
+      } catch (e) {
+        return err(e);
+      }
+    },
+  );
+
+  server.registerTool(
+    "risk_forecast",
+    {
+      title: "Forecast session risk",
+      description:
+        "Deterministic 0-100 session risk score (low/moderate/high/critical) combining hostile targets, heat, fuel hours, hull integrity, cargo fill, and opt-in 7-day journal trends into a ranked what_kills_you_first list with time-to-critical estimates, mitigations, missing telemetry disclosure, and confidence.",
+      inputSchema: {},
+      annotations: readOnly,
+    },
+    async () => {
+      try {
+        return ok(
+          await composeRiskForecast(bridge, { journal: options.journal }),
+        );
+      } catch (e) {
+        return err(e);
+      }
+    },
+  );
+
+  server.registerTool(
+    "loot_triage",
+    {
+      title: "Rank cargo value density and triage overflow",
+      description:
+        "Suggestion-only (executed: false always) cargo ranker ordering non-fuel stacks by value density per m3 (Digital Chemistry richness, objective relevance, recipe scarcity). When cargo exceeds cargo_threshold_percent (default 85), suggests lowest-density non-fuel jettison candidates with freed volume. Fuel stacks are never suggested.",
+      inputSchema: {
+        cargo_threshold_percent: z.number().positive().max(100).default(85),
+      },
+      annotations: readOnly,
+    },
+    async ({ cargo_threshold_percent }: { cargo_threshold_percent: number }) => {
+      try {
+        return ok(await composeLootTriage(bridge, cargo_threshold_percent));
+      } catch (e) {
+        return err(e);
+      }
+    },
+  );
+
+  server.registerTool(
+    "recipe_roi",
+    {
+      title: "Rank crafting schemas by ROI",
+      description:
+        "Rank craftable and near-miss schemas by value (objective relevance, downstream recipe usage count) divided by input scarcity (missing count, rare/trait properties) using non-fuel cargo only. Returns top_n with score breakdown and near-miss flags.",
+      inputSchema: {
+        top_n: z.number().int().min(1).max(25).default(5),
+        max_missing: z.number().int().min(0).default(2),
+      },
+      annotations: readOnly,
+    },
+    async ({
+      top_n,
+      max_missing,
+    }: {
+      top_n: number;
+      max_missing: number;
+    }) => {
+      try {
+        return ok(
+          await composeRecipeRoi(bridge, {
+            topN: top_n,
+            maxMissing: max_missing,
+          }),
+        );
+      } catch (e) {
+        return err(e);
+      }
+    },
+  );
+
+  server.registerTool(
+    "return_trip",
+    {
+      title: "Check if one more run is safe",
+      description:
+        "Read-only go / caution / return_now verdict (can_i_make_one_more_run) evaluating fuel hours, cargo headroom, shield endurance estimate, heat state, hull integrity, and hostile presence with explicit margins, assumptions labeled estimate, missing telemetry, and a checklist.",
+      inputSchema: {
+        run_minutes: z.number().positive().default(30),
+        expected_cargo_m3: z.number().min(0).default(10),
+        offline_hours: z.number().positive().default(8),
+      },
+      annotations: readOnly,
+    },
+    async ({
+      run_minutes,
+      expected_cargo_m3,
+      offline_hours,
+    }: {
+      run_minutes: number;
+      expected_cargo_m3: number;
+      offline_hours: number;
+    }) => {
+      try {
+        return ok(
+          await composeReturnTrip(bridge, {
+            runMinutes: run_minutes,
+            expectedCargoM3: expected_cargo_m3,
+            offlineHours: offline_hours,
+          }),
         );
       } catch (e) {
         return err(e);

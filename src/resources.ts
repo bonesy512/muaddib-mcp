@@ -285,6 +285,79 @@ export const TOOL_CATALOG = [
     },
     composes_downstream: ["list_objectives"],
   },
+  {
+    name: "risk_forecast",
+    title: "Forecast session risk",
+    read_only: true,
+    description:
+      "Deterministic 0-100 session risk score (low/moderate/high/critical) with what_kills_you_first ranking, time-to-critical estimates, mitigations, missing telemetry disclosure, and confidence.",
+    arguments: {},
+    composes_downstream: [
+      "get_vitals",
+      "list_modules",
+      "get_ship_stats",
+      "list_sections",
+      "get_temperature",
+      "list_targets",
+    ],
+  },
+  {
+    name: "loot_triage",
+    title: "Rank cargo value density and triage overflow",
+    read_only: true,
+    description:
+      "Suggestion-only (executed: false always) cargo value-density ranker per m3 with lowest-density non-fuel jettison candidates when cargo exceeds threshold (fuel stacks strictly protected).",
+    arguments: {
+      cargo_threshold_percent: "number 0<x<=100 (default: 85)",
+    },
+    composes_downstream: [
+      "get_vitals",
+      "list_cargo",
+      "show_info",
+      "list_objectives",
+      "list_industry",
+      "list_recipes",
+    ],
+  },
+  {
+    name: "recipe_roi",
+    title: "Rank crafting schemas by ROI",
+    read_only: true,
+    description:
+      "Ranks craftable and near-miss schemas by objective relevance and downstream recipe usage vs input scarcity (non-fuel cargo only), returning top_n with score breakdowns.",
+    arguments: {
+      top_n: "integer 1..25 (default: 5)",
+      max_missing: "integer >= 0 (default: 2)",
+    },
+    composes_downstream: [
+      "list_industry",
+      "list_recipes",
+      "list_cargo",
+      "list_objectives",
+      "show_info",
+    ],
+  },
+  {
+    name: "return_trip",
+    title: "Check if one more run is safe",
+    read_only: true,
+    description:
+      "Read-only go / caution / return_now verdict (can_i_make_one_more_run) evaluating fuel hours, cargo headroom, shield endurance estimate, heat, hull, and hostile presence with margins and checklist.",
+    arguments: {
+      run_minutes: "number > 0 (default: 30)",
+      expected_cargo_m3: "number >= 0 (default: 10)",
+      offline_hours: "number > 0 (default: 8)",
+    },
+    composes_downstream: [
+      "get_vitals",
+      "list_modules",
+      "get_ship_stats",
+      "list_sections",
+      "get_temperature",
+      "list_cargo",
+      "list_targets",
+    ],
+  },
 ] as const;
 
 function jsonResourceResult(uri: URL, payload: unknown) {
@@ -334,7 +407,7 @@ export function registerResources(
     {
       title: "Muad'Dib tool catalog",
       description:
-        "Read-only catalog of all 15 Muad'Dib tools, 4 prompts, 3 resources, and the 19-tool observe allowlist.",
+        "Read-only catalog of all 19 Muad'Dib tools, 4 prompts, 3 resources, and the 19-tool observe allowlist.",
       mimeType: "application/json",
     },
     async (uri) =>

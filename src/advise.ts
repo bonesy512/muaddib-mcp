@@ -2,6 +2,7 @@ import type { Bridge } from "./bridge.js";
 import { stripForbiddenFields } from "./bridge.js";
 import {
   type AnomalyDetectionReport,
+  analyzeSevenDayHistory,
   detectJournalAnomalies,
 } from "./history.js";
 import {
@@ -16,6 +17,12 @@ import {
   composeSafeToLogOff,
 } from "./logoff.js";
 import { type SessionPlan, composeSessionPlan } from "./planner.js";
+import {
+  type RiskBand,
+  type RiskConfidence,
+  type RiskForecastResult,
+  evaluateRiskForecast,
+} from "./risk.js";
 import {
   ALERT_THRESHOLDS,
   type StatusBriefing,
@@ -35,11 +42,20 @@ export interface AdviceAction {
   tool_hint: string;
 }
 
+export interface AdviceRiskSummary {
+  score: number;
+  band: RiskBand;
+  confidence: RiskConfidence;
+  headline: string;
+  top_hazard: string | null;
+}
+
 export interface AdviceResult {
   goal?: string;
   actions: AdviceAction[];
   summary: string;
   anomalies?: AnomalyDetectionReport;
+  risk_forecast?: AdviceRiskSummary;
 }
 
 export interface AdviceObjectivesInput {
@@ -145,6 +161,7 @@ export function evaluateAdvice(input: {
   sessionPlan?: SessionPlan | null;
   journalEntries?: JournalEntry[];
   journalEnabled?: boolean;
+  riskForecast?: RiskForecastResult | null;
   now?: Date;
   goal?: string;
 }): AdviceResult {
@@ -155,10 +172,54 @@ export function evaluateAdvice(input: {
     sessionPlan,
     journalEntries,
     journalEnabled,
+    riskForecast: providedRisk,
     now,
     goal,
   } = input;
   const candidates: CandidateAction[] = [];
+
+  const riskForecast =
+    providedRisk ??
+    evaluateRiskForecast({
+      ship: {
+        hull_percent: status.ship.hull_percent,
+        fuel: status.ship.fuel,
+        cargo: status.ship.cargo,
+        displacement_shield: status.ship.displacement_shield,
+        temperature: status.ship.temperature,
+      },
+      targets: null,
+      recurringTrends:
+        journalEnabled && Array.isArray(journalEntries)
+          ? analyzeSevenDayHistory(journalEntries, [], {
+              enabled: true,
+              now,
+            }).recurring_alerts
+          : [],
+      journalEnabled: journalEnabled === true,
+    });
+
+  // Wire high/critical session risk (and any active hostile lock/attack) at the top of advise ranking.
+  const topHazard = riskForecast.what_kills_you_first[0] ?? null;
+  if (topHazard && topHazard.hazard === "hostiles") {
+    candidates.push({
+      priority: 5,
+      severity: topHazard.points >= 25 ? "critical" : "warning",
+      action: topHazard.mitigation,
+      why: riskForecast.headline,
+      tool_hint: "risk_forecast",
+    });
+  } else if (riskForecast.band === "critical" || riskForecast.band === "high") {
+    candidates.push({
+      priority: riskForecast.band === "critical" ? 9 : 19,
+      severity: riskForecast.band === "critical" ? "critical" : "warning",
+      action:
+        topHazard?.mitigation ??
+        "Reduce session risk exposure before continuing.",
+      why: riskForecast.headline,
+      tool_hint: "risk_forecast",
+    });
+  }
 
   // Track which critical conditions already fired so we do not duplicate them as warnings.
   let hasCriticalHeat = false;
@@ -483,6 +544,13 @@ export function evaluateAdvice(input: {
     actions,
     summary,
     anomalies: anomalyReport,
+    risk_forecast: {
+      score: riskForecast.score,
+      band: riskForecast.band,
+      confidence: riskForecast.confidence,
+      headline: riskForecast.headline,
+      top_hazard: topHazard ? topHazard.hazard : null,
+    },
   });
 }
 
@@ -501,6 +569,19 @@ export async function composeAdvice(
     bridge.request<AdviceObjectivesInput>("objectives"),
   ]);
 
+  let targets: { attacking_me?: unknown[]; targeted_by?: unknown[] } | null =
+    null;
+  if (typeof bridge.callAllowlistedDownstream === "function") {
+    try {
+      targets = await bridge.callAllowlistedDownstream<{
+        attacking_me?: unknown[];
+        targeted_by?: unknown[];
+      }>("list_targets");
+    } catch {
+      targets = null;
+    }
+  }
+
   const sessionPlan = trimmedGoal
     ? await composeSessionPlan(bridge, trimmedGoal)
     : null;
@@ -515,6 +596,27 @@ export async function composeAdvice(
     }
   }
 
+  const nowDate = nowFn();
+  const recurringTrends = journalEnabled
+    ? analyzeSevenDayHistory(journalEntries, [], {
+        enabled: true,
+        now: nowDate,
+      }).recurring_alerts
+    : [];
+
+  const riskForecast = evaluateRiskForecast({
+    ship: {
+      hull_percent: status.ship.hull_percent,
+      fuel: status.ship.fuel,
+      cargo: status.ship.cargo,
+      displacement_shield: status.ship.displacement_shield,
+      temperature: status.ship.temperature,
+    },
+    targets,
+    recurringTrends,
+    journalEnabled,
+  });
+
   return evaluateAdvice({
     status,
     logoff,
@@ -522,7 +624,8 @@ export async function composeAdvice(
     sessionPlan,
     journalEntries,
     journalEnabled,
-    now: nowFn(),
+    riskForecast,
+    now: nowDate,
     goal: trimmedGoal || undefined,
   });
 }

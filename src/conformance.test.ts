@@ -81,6 +81,10 @@ const EXPECTED_MUADDIB_TOOLS = [
   "plan_route",
   "get_briefing",
   "track_goals",
+  "risk_forecast",
+  "loot_triage",
+  "recipe_roi",
+  "return_trip",
 ] as const;
 
 const DOCUMENTED_ERROR_CODES = [
@@ -193,19 +197,19 @@ describe("Muad'Dib trust & contract conformance", () => {
     }
   });
 
-  it("all 15 Muad'Dib MCP tools are registered with strict readOnly annotations", async () => {
+  it("all 19 Muad'Dib MCP tools are registered with strict readOnly annotations", async () => {
     const bridge = new MockBridge();
     await bridge.connect();
 
     const server = new McpServer({
       name: "muaddib-conformance-test",
-      version: "1.0.0-rc.2",
+      version: "1.0.0-rc.3",
     });
     registerTools(server, bridge);
 
     const client = new Client({
       name: "muaddib-conformance-client",
-      version: "1.0.0-rc.2",
+      version: "1.0.0-rc.3",
     });
     const [clientTransport, serverTransport] =
       InMemoryTransport.createLinkedPair();
@@ -214,7 +218,7 @@ describe("Muad'Dib trust & contract conformance", () => {
 
     try {
       const { tools } = await client.listTools();
-      assert.equal(tools.length, 15);
+      assert.equal(tools.length, 19);
       assert.deepEqual(
         tools.map((t) => t.name).sort(),
         [...EXPECTED_MUADDIB_TOOLS].sort(),

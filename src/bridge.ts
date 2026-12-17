@@ -1916,8 +1916,53 @@ export class MockBridge implements Bridge {
   }
   async callAllowlistedDownstream<T = unknown>(
     toolName: string,
+    args?: Record<string, unknown>,
   ): Promise<T> {
     assertAllowedDownstreamTool(toolName);
+    if (toolName === "list_recipes") {
+      const modId = Number(args?.module_id);
+      if (modId === 1001) {
+        return stripForbiddenFields({
+          module_id: 1001,
+          recipes: [
+            {
+              recipe_id: 3001,
+              name: "Refine Alloy",
+              kind: "refine",
+              run_seconds: 30,
+              inputs_per_run: [
+                { index: 0, type_id: 100, name: "Raw Ore", per_run: 50, unit: "kg" },
+              ],
+              outputs_per_run: [
+                { index: 0, type_id: 201, name: "Refined Alloy", per_run: 10, unit: "kg" },
+              ],
+            },
+          ],
+        }) as T;
+      }
+      if (modId === 1002) {
+        return stripForbiddenFields({
+          module_id: 1002,
+          recipes: [
+            {
+              recipe_id: 4001,
+              name: "Mass Displacement Shield",
+              kind: "print",
+              run_seconds: 40,
+              inputs_per_run: [
+                { index: 0, type_id: 98214, name: "Structural Plate", per_run: 500, unit: "count" },
+                { index: 1, type_id: 83839, name: "C-Salt", per_run: 5, unit: "kg" },
+                { index: 2, type_id: 201, name: "Refined Alloy", per_run: 20, unit: "kg" },
+              ],
+              outputs_per_run: [
+                { index: 0, type_id: 99034, name: "Displacement Shield", per_run: 1, unit: "units" },
+              ],
+            },
+          ],
+        }) as T;
+      }
+      return { module_id: args?.module_id ?? 0, recipes: [] } as T;
+    }
     const mockMap: Record<string, unknown> = {
       get_vitals: {
         hull_hp: 2100,
@@ -2011,6 +2056,16 @@ export class MockBridge implements Bridge {
             type_name: "C-Salt",
             quantity: 9.2,
             unit: "kg",
+            volume: 4.6,
+            is_fuel: false,
+          },
+          {
+            item_id: 2,
+            type_id: 98214,
+            type_name: "Structural Plate",
+            quantity: 740,
+            unit: "count",
+            volume: 13.8,
             is_fuel: false,
           },
         ],

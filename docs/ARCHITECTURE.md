@@ -21,7 +21,7 @@ Muad'Dib (`muaddib-mcp`) is a thin, local-only TypeScript MCP server that sits b
 |    • validate -> src/validate.ts (boarded-ship checklist)
 |                                                  |
 |  MCP surface (tools + prompts + resources)       |
-|    15 read-only tools, 4 prompts, 3 resources,   |
+|    19 read-only tools, 4 prompts, 3 resources,   |
 |    opt-in plugins (MUADDIB_PLUGINS=1, default off)|
 |    opt-in v2 actions (MUADDIB_ACTIONS=1, off)    |
 |    Zod validation, retryable: false errors       |
@@ -100,7 +100,7 @@ Every composed payload passes through defense-in-depth sanitization before leavi
 
 1. **Recursive forbidden-key stripping (`stripForbiddenFields` in [src/bridge.ts](../src/bridge.ts)):** Recursively removes identity fields (`ship_name`, `player_name`, `character_name`, `character_id`, `pilot_name`, `pilot_id`, `owner`, `owner_name`, `owner_id`), spatial vectors and coordinates (`position`, `positions`, `pos`, `coords`, `coordinates`, `coordinate`, `location`, `velocity`, `x`, `y`, `z`, `tip_x`, `tip_y`, `world_direction`, `bearing`, `azimuth`, `elevation`), and HUD markers (`marker`, `markers`) at every nesting depth.
 2. **Celestial-only scan filtering (`get_system_scan`):** Filters `list_landmarks`, `get_map_info`, and `list_sites` through a strict natural-celestial allowlist plus an exclusion pattern covering player structures, stations, docking ports, smart gates, refuges, cairns, ships, and beacons. Untrusted name strings pass through strictly as plain JSON data.
-3. **Fuel exclusion (`get_schemas`, `analyze_material`, `plan_craft`, & `plan_session`):** Every cargo stack with `is_fuel: true` is excluded from available crafting inputs, shopping-list subtraction, and `item_ids` sent to `preview_recipe`.
+3. **Fuel exclusion (`get_schemas`, `analyze_material`, `plan_craft`, `plan_session`, `loot_triage`, & `recipe_roi`):** Every cargo stack with `is_fuel: true` is excluded from available crafting inputs, shopping-list subtraction, ROI evaluation, `item_ids` sent to `preview_recipe`, and `loot_triage` jettison suggestions.
 4. **Bounded fan-out & uncertainty preservation:** `get_inventory` caps `show_info` calls at 100 stacks (`truncated: true` above 100), and `analyze_material` returns raw `low`/`high` SNR bands on scanned rocks and reports `analyzed: 0` as unscanned without fabricating values or yields.
 5. **Opt-in local journal sanitization (`src/journal.ts`):** Disabled by default (`MUADDIB_JOURNAL=1` to opt in); writes strictly to local `~/.muaddib/journal.jsonl` after stripping forbidden identity, coordinate, marker, and other-player keys.
 6. **Opt-in local plugin boundary (`src/plugin.ts`):** Disabled by default (`MUADDIB_PLUGINS=1` to opt in); loads `~/.muaddib/plugins/` with a frozen `ctx` (`callDownstream` + `stripForbiddenFields` only), forced `readOnly` annotations, automatic output sanitization, and per-plugin error isolation.
