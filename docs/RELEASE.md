@@ -43,7 +43,7 @@ mcp, model-context-protocol, eve-frontier, ghost-protocol, typescript, ai-copilo
 
 3. In repository **Settings**:
    - Enable **Private vulnerability reporting** (GitHub Security Advisories), matching [SECURITY.md](../SECURITY.md).
-   - Protect `main` with required status checks for `.github/workflows/ci.yml` (Node 20 and Node 22).
+   - Protect `main` with required status checks for `.github/workflows/ci.yml` (Node 20 and Node 22) and `.github/workflows/conformance.yml` (preflight + trust conformance report).
    - Configure npm Trusted Publishing (OIDC) or an automation `NPM_TOKEN` secret for provenance publishing.
 
 ---
@@ -70,7 +70,7 @@ feat: initial Muad'Dib (muaddib-mcp) v1.0.0-rc.3 release candidate
   separate muaddib-actions pairing: dry-run confirm gate, code safety stops,
   frozen 5-tool ACTION_ALLOWLIST, permanent destructive bans, craft + raise_shield
   with honest capability_unavailable fallback, and preview-only mine
-- Full unit + trust conformance test suite (72 tests) and release preflight
+- Full unit + trust conformance test suite (77 tests) and release preflight
 ```
 
 ```bash
@@ -82,7 +82,7 @@ git remote add origin https://github.com/bonesy512/muaddib-mcp.git
 git push -u origin main
 ```
 
-Wait for `.github/workflows/ci.yml` to go green on both Node 20 and Node 22 (running `npm ci`, `npm run build`, and `npm test`, including `src/conformance.test.ts`).
+Wait for `.github/workflows/ci.yml` (Node 20 & 22) and `.github/workflows/conformance.yml` (preflight + job summary + `conformance-report` artifact) to go green.
 
 ---
 
@@ -98,19 +98,89 @@ Create a GitHub Release for `v1.0.0-rc.3` pasting the `[1.0.0-rc.3]` section fro
 
 ---
 
-## Step 4 — Publish to npm with Provenance
+## Step 4 — npm Publish Dry-Run Checklist & Provenance Publish
 
-Publish from a GitHub Actions workflow with `permissions: { id-token: write, contents: read }` (required by npm provenance attestation via Sigstore). `package.json` already sets `"publishConfig": { "access": "public", "provenance": true }` and `"prepublishOnly": "npm run build && npm test"`:
+> **DO NOT RUN any publish or rollback command below until [LIVE-VALIDATION.md](./LIVE-VALIDATION.md) passes end-to-end on a boarded ship, `node dist/index.js validate --diff` reports zero unexpected drift, and both CI workflows (`ci.yml` and `conformance.yml`) are green on `main`.**
+
+### 4a. Account & 2FA Verification (`whoami` + 2FA)
 
 ```bash
-# For release candidates, publish under the next dist-tag (omit --tag for 1.0.0):
+# DO NOT RUN until live validation passes (maintainer release session only):
+
+# 1. Confirm you are authenticated as the intended npm publisher account
+npm whoami
+
+# 2. Confirm 2FA is enforced on the account (expect tfa mode: auth-and-writes)
+npm profile get
+npm profile get tfa
+
+# 3. After initial package creation, enforce 2FA / automation-token policy on the package
+#    (or configure npm Trusted Publishing via GitHub Actions OIDC on npmjs.com):
+npm access set mfa=automation muaddib-mcp
+```
+
+If publishing interactively with 2FA enabled (without CI OIDC), npm requires `--otp=<6-digit-code>` on every write command. Note that `--provenance` **cannot** be generated from a local laptop; Sigstore provenance attestation requires GitHub Actions OIDC (`permissions: { id-token: write, contents: read }`).
+
+### 4b. Local Dry-Run Verification (Inspection Only — Uploads Nothing)
+
+```bash
+# DO NOT RUN publish until live validation passes; inspect tarball and registry metadata first:
+npm ci
+npm run preflight
+npm pack --dry-run
+npm publish --dry-run --access public --tag next
+```
+
+Verify in the dry-run output:
+- Package name is `muaddib-mcp`, version is `1.0.0-rc.3`, `dist-tag` is `next`, and `access` is `public`.
+- Tarball contains only `dist/`, `README.md`, `LICENSE`, `CHANGELOG.md`, `docs/`, and `examples/` — and zero `examples/**/node_modules`, `dist/*.test.*`, `.env`, `.jsonl`, `.log`, or `.tgz` files.
+
+### 4c. Publish Release Candidate with Provenance & `dist-tag next`
+
+`package.json` already configures `"publishConfig": { "access": "public", "provenance": true }` and `"prepublishOnly": "npm run build && npm test"`. Run from a dedicated GitHub Actions release workflow with `permissions: { id-token: write, contents: read }` (never from an unverified branch):
+
+```bash
+# DO NOT RUN until docs/LIVE-VALIDATION.md passes on a boarded ship!
+# Release candidates MUST use --tag next so `npx muaddib-mcp` / `latest` stays protected:
 npm publish --provenance --access public --tag next
+
+# Verify dist-tags immediately after publish (expect `next: 1.0.0-rc.3`):
+npm dist-tag ls muaddib-mcp
+```
+
+When later promoting a live-validated GA `1.0.0` release (after bumping version to `1.0.0` across `package.json`, `server.json`, and `src/`):
+
+```bash
+# DO NOT RUN until 1.0.0 GA is tagged and live-validated:
+npm publish --provenance --access public --tag latest
 ```
 
 Verify on `https://www.npmjs.com/package/muaddib-mcp`:
-- Version `1.0.0-rc.3` (or `1.0.0`) is live.
-- The green **Built and signed on GitHub Actions** provenance badge links back to the exact commit and workflow run.
-- Tarball contents include only `dist/`, `README.md`, `LICENSE`, `CHANGELOG.md`, `docs/`, and `examples/` (and zero `examples/**/node_modules`, `.env`, or `.jsonl` files).
+- Version `1.0.0-rc.3` appears under the `next` tag (or `1.0.0` under `latest`).
+- The green **Built and signed on GitHub Actions** provenance badge links back to the exact commit SHA and workflow run.
+- Tarball file list matches the dry-run inspection above.
+
+### 4d. Rollback Procedure (`npm deprecate` & `dist-tag` Rollback)
+
+npm blocks `npm unpublish` after 72 hours and discourages unpublishing even inside 72 hours because it breaks downstream lockfiles. **Always roll back by deprecating the bad version and repointing the dist-tag:**
+
+```bash
+# DO NOT RUN unless rolling back a broken or unsafe published release!
+
+# 1. Deprecate the bad release candidate with an actionable message
+#    (add --otp=<6-digit-code> when running interactively with 2FA):
+npm deprecate muaddib-mcp@1.0.0-rc.3 "Deprecated: <brief reason>. Upgrade to <fixed-version>."
+
+# 2. Repoint the `next` dist-tag to the last known-good version (if one exists):
+npm dist-tag add muaddib-mcp@<last-good-version> next
+
+#    Or remove the `next` tag entirely if no prior good RC exists:
+npm dist-tag rm muaddib-mcp next
+
+# 3. Verify deprecation warning and dist-tags on the registry:
+npm view muaddib-mcp dist-tags
+npm view muaddib-mcp@1.0.0-rc.3 deprecated
+```
 
 ---
 

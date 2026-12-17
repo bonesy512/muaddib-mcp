@@ -82,8 +82,12 @@ Remove-Item Env:MUADDIB_ACTIONS -ErrorAction SilentlyContinue
 ```powershell
 node dist/index.js validate
 
+# Patch-day inventory drift check vs docs/official-tools.md (exits nonzero on drift):
+node dist/index.js validate --diff
+
 # Optional structured JSON snapshot for bug reports:
 node dist/index.js validate --json
+node dist/index.js validate --diff --json
 ```
 
 ### Expected Output
@@ -222,7 +226,7 @@ Let `watch` run for **5 minutes** (~20 polls), then press **`Ctrl+C`**.
 
 - [ ] Step 1: Read-only `muaddib` (`--scopes observe`) paired cleanly
 - [ ] Step 2: `doctor` passed 4/4 checks (`exit 0`)
-- [ ] Step 3: `validate` passed 19/19 read-only tools & 7/7 downstream shapes (`exit 0`)
+- [ ] Step 3: `validate` passed 19/19 read-only tools & 7/7 downstream shapes (`exit 0`) and `validate --diff` confirmed zero unexpected inventory drift (`exit 0`)
 - [ ] Step 4: `get_briefing` returned accurate 30s briefing with zero leaked fields
 - [ ] Step 5: `craft` dry-run verified + 1 small confirmed craft succeeded with zero fuel consumed (`preview_recipe` live shape noted)
 - [ ] Step 6: `raise_shield` dry-run verified and live Displacement Shield module flags recorded in [V2-ACTIONS.md](./V2-ACTIONS.md)

@@ -2,6 +2,8 @@
 
 Snapshot generated from the live local `eve-frontier` MCP server schemas (`~/.gemini/antigravity/mcp/eve-frontier/*.json`) cross-referenced against `available_commands(only_available: false)` on 2026-12-16.
 
+> **Patch-day drift check & manual snapshot refresh:** Run `node dist/index.js validate --diff` (read-only; exits nonzero on added/removed/changed tools or scope moves; never overwrites this file). Refreshing this snapshot is **manual only** — preview with `node scripts/update-official-snapshot.mjs` and write only after review with `node scripts/update-official-snapshot.mjs --write`, then inspect `git diff docs/official-tools.md` and run `npm run preflight`.
+
 ## Summary
 
 - **Total exposed MCP tools:** `301` (`295` game commands reported by `available_commands` across `13` official scopes + `6` MCP-server session/meta tools).

@@ -17,6 +17,10 @@ import {
   recordSessionEnd,
   recordSessionStart,
 } from "./journal.js";
+import {
+  formatInventoryDiffReport,
+  runValidateDiff,
+} from "./patch-diff.js";
 import { loadAndRegisterPlugins } from "./plugin.js";
 import { registerPrompts } from "./prompts.js";
 import { registerResources } from "./resources.js";
@@ -43,7 +47,7 @@ import { parseWatchArgs, runWatch } from "./watch.js";
  * Run `doctor` to verify binary, client, observe pairing, boarded ship, journal, plugins, and v2 actions.
  * Run `watch [--interval 15] [--mock] [--notify]` to monitor ship vitals and heat alerts.
  * Run `journal [--tail 20] | --off` to inspect or disable the opt-in local journal.
- * Run `validate [--mock] [--json]` to run every read-only tool once and check downstream shape drift.
+ * Run `validate [--mock] [--json] [--diff]` to run every read-only tool once, check shape drift, or diff downstream inventory against docs/official-tools.md.
  */
 
 const cliArgs = process.argv.slice(2);
@@ -160,7 +164,16 @@ async function main() {
     process.exit(0);
   }
   if (cliArgs[0] === "validate") {
-    const { mock, json } = parseValidateArgs(cliArgs.slice(1));
+    const { mock, json, diff } = parseValidateArgs(cliArgs.slice(1));
+    if (diff) {
+      const diffReport = await runValidateDiff({ mock });
+      console.log(
+        json
+          ? JSON.stringify(diffReport, null, 2)
+          : formatInventoryDiffReport(diffReport),
+      );
+      process.exit(diffReport.ok ? 0 : 1);
+    }
     const report = await runValidate({ mock });
     console.log(json ? JSON.stringify(report, null, 2) : formatValidateReport(report));
     process.exit(report.ok ? 0 : 1);

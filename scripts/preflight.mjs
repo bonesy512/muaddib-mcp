@@ -9,6 +9,9 @@
  * 3. links            — relative markdown link verification across all .md files
  * 4. pack --dry-run   — npm pack --dry-run using an isolated temp npm cache
  * 5. audit            — scans repo files for personal user paths and secret tokens
+ * Optional flags (used by CI conformance reporting; default off):
+ *   --report-dir <dir>   Writes conformance-report.md and conformance-report.json
+ *                        into <dir> (does not touch the repository tree).
  */
 
 import { spawnSync } from "node:child_process";
@@ -22,6 +25,20 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..");
 
 const IGNORED_DIRS = new Set([".git", "node_modules", "dist"]);
+
+function parseCliArgs(argv) {
+  let reportDir = null;
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--report-dir" && argv[i + 1]) {
+      reportDir = argv[++i];
+    } else if (argv[i].startsWith("--report-dir=")) {
+      reportDir = argv[i].slice("--report-dir=".length);
+    }
+  }
+  return { reportDir };
+}
+
+const CLI_ARGS = parseCliArgs(process.argv.slice(2));
 
 function runNpm(args) {
   const isWin = process.platform === "win32";
@@ -71,14 +88,52 @@ function checkBuild() {
   return { name: "build", ok: true, ms, detail: "tsc exited 0" };
 }
 
+function parseTapConformanceSuite(output) {
+  const lines = output.split(/\r?\n/);
+  const cases = [];
+  let inConformance = false;
+
+  for (const line of lines) {
+    if (/^# Subtest:\s+Muad'Dib trust & contract conformance\s*$/.test(line)) {
+      inConformance = true;
+      continue;
+    }
+    if (inConformance && /^(?:ok|not ok) \d+ - Muad'Dib trust & contract conformance/.test(line)) {
+      inConformance = false;
+      continue;
+    }
+    if (inConformance) {
+      const m = /^\s{4}(ok|not ok) \d+ - (.+)$/.exec(line);
+      if (m) {
+        cases.push({
+          name: m[2].trim(),
+          ok: m[1] === "ok",
+        });
+      }
+    }
+  }
+
+  return cases;
+}
+
 function checkTest() {
   const started = Date.now();
   const res = runNpm(["test"]);
   const ms = Date.now() - started;
   const combined = `${res.stdout}\n${res.stderr}`;
+  const totalMatch = /^# tests (\d+)/m.exec(combined);
   const passMatch = /^# pass (\d+)/m.exec(combined);
   const failMatch = /^# fail (\d+)/m.exec(combined);
   const suitesMatch = /^# suites (\d+)/m.exec(combined);
+  const conformanceCases = parseTapConformanceSuite(combined);
+
+  const testStats = {
+    total: totalMatch ? Number(totalMatch[1]) : null,
+    pass: passMatch ? Number(passMatch[1]) : null,
+    fail: failMatch ? Number(failMatch[1]) : null,
+    suites: suitesMatch ? Number(suitesMatch[1]) : null,
+    conformanceCases,
+  };
 
   if (res.status !== 0) {
     return {
@@ -86,13 +141,15 @@ function checkTest() {
       ok: false,
       ms,
       detail: `${passMatch?.[1] ?? "?"} pass, ${failMatch?.[1] ?? "?"} fail`,
+      testStats,
     };
   }
   return {
     name: "test",
     ok: true,
     ms,
-    detail: `${passMatch?.[1] ?? "?"}/${passMatch?.[1] ?? "?"} passed (${suitesMatch?.[1] ?? "?"} suites)`,
+    detail: `${passMatch?.[1] ?? "?"}/${totalMatch?.[1] ?? passMatch?.[1] ?? "?"} passed (${suitesMatch?.[1] ?? "?"} suites)`,
+    testStats,
   };
 }
 
@@ -257,6 +314,96 @@ console.log(formatTable(results));
 console.log("");
 
 const allPassed = results.every((r) => r.ok);
+
+function writeConformanceReport(reportDir) {
+  fs.mkdirSync(reportDir, { recursive: true });
+  const testResult = results.find((r) => r.name === "test");
+  const stats = testResult?.testStats ?? {
+    total: null,
+    pass: null,
+    fail: null,
+    suites: null,
+    conformanceCases: [],
+  };
+  const conformanceCases = stats.conformanceCases ?? [];
+  const conformancePass = conformanceCases.filter((c) => c.ok).length;
+  const generatedAt = new Date().toISOString();
+
+  const jsonReport = {
+    package: pkg.name,
+    version: pkg.version,
+    generated_at: generatedAt,
+    node_version: process.version,
+    ok: allPassed,
+    checks: results.map(({ name, ok, ms, detail }) => ({
+      name,
+      status: ok ? "PASS" : "FAIL",
+      duration_ms: ms,
+      detail,
+    })),
+    tests: {
+      total: stats.total,
+      passed: stats.pass,
+      failed: stats.fail,
+      suites: stats.suites,
+    },
+    conformance: {
+      passed: conformancePass,
+      total: conformanceCases.length,
+      cases: conformanceCases,
+    },
+  };
+
+  const mdLines = [
+    `# Muad'Dib Preflight & Conformance Report`,
+    "",
+    `- **Package:** \`${pkg.name}@${pkg.version}\``,
+    `- **Overall Status:** ${allPassed ? "PASS" : "FAIL"} (${results.filter((r) => r.ok).length}/${results.length} checks)`,
+    `- **Node.js:** \`${process.version}\``,
+    `- **Generated:** \`${generatedAt}\``,
+    "",
+    "## Preflight Summary",
+    "",
+    "| Check | Status | Duration | Detail |",
+    "| --- | :---: | ---: | --- |",
+    ...results.map(
+      (r) => `| \`${r.name}\` | ${r.ok ? "PASS" : "FAIL"} | ${r.ms}ms | ${r.detail} |`,
+    ),
+    "",
+    "## Test & Trust Conformance Summary",
+    "",
+    `- **Total tests:** ${stats.pass ?? "?"}/${stats.total ?? "?"} passed (${stats.fail ?? "?"} failed across ${stats.suites ?? "?"} suites)`,
+    `- **Trust & contract conformance checks:** ${conformancePass}/${conformanceCases.length} passed`,
+    "",
+  ];
+
+  if (conformanceCases.length > 0) {
+    mdLines.push(
+      "| Conformance Assertion | Status |",
+      "| --- | :---: |",
+      ...conformanceCases.map(
+        (c) => `| ${c.name.replace(/\|/g, "\\|")} | ${c.ok ? "PASS" : "FAIL"} |`,
+      ),
+      "",
+    );
+  }
+
+  fs.writeFileSync(
+    path.join(reportDir, "conformance-report.md"),
+    `${mdLines.join("\n")}\n`,
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(reportDir, "conformance-report.json"),
+    `${JSON.stringify(jsonReport, null, 2)}\n`,
+    "utf8",
+  );
+}
+
+if (CLI_ARGS.reportDir) {
+  writeConformanceReport(CLI_ARGS.reportDir);
+}
+
 if (allPassed) {
   console.log(`Preflight PASSED (${results.length}/${results.length} checks).`);
   process.exit(0);

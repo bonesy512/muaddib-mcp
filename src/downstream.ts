@@ -114,12 +114,20 @@ export function assertAllowedDownstreamTool(
   }
 }
 
+export interface DownstreamMcpTool {
+  name: string;
+  description?: string;
+  inputSchema?: Record<string, unknown>;
+}
+
 export interface DownstreamCaller {
   connect(): Promise<void>;
   callTool<T = unknown>(
     name: string,
     args?: Record<string, unknown>,
   ): Promise<T>;
+  /** Strictly read-only MCP `tools/list` discovery (never invokes a tool). */
+  listTools?(): Promise<DownstreamMcpTool[]>;
   close?(): Promise<void>;
 }
 
@@ -475,6 +483,49 @@ export class DownstreamClient implements DownstreamCaller {
       "capability_unavailable",
       `Downstream tool "${name}" returned an empty response.`,
     );
+  }
+
+  /**
+   * Read-only MCP `tools/list` metadata discovery (handles pagination).
+   * Never executes any game command or mutating operation.
+   */
+  async listTools(): Promise<DownstreamMcpTool[]> {
+    this.assertSessionOpen();
+    if (!this.connected || !this.client) {
+      throw new BridgeError(
+        "not_connected",
+        "Downstream Ghost Protocol client is not connected.",
+      );
+    }
+
+    const out: DownstreamMcpTool[] = [];
+    let cursor: string | undefined;
+    try {
+      for (let page = 0; page < 50; page++) {
+        const res = await this.client.listTools(cursor ? { cursor } : undefined);
+        const tools = Array.isArray(res.tools) ? res.tools : [];
+        for (const t of tools) {
+          if (typeof t?.name === "string" && t.name.length > 0) {
+            out.push({
+              name: t.name,
+              ...(typeof t.description === "string"
+                ? { description: t.description }
+                : {}),
+              ...(t.inputSchema && typeof t.inputSchema === "object"
+                ? { inputSchema: t.inputSchema as Record<string, unknown> }
+                : {}),
+            });
+          }
+        }
+        if (!res.nextCursor) break;
+        cursor = res.nextCursor;
+      }
+      return out;
+    } catch (e) {
+      const mapped = mapDownstreamError(e, "Downstream listTools failed");
+      this.recordTerminalError(mapped, extractErrorDetails(e));
+      throw mapped;
+    }
   }
 
   async close(): Promise<void> {

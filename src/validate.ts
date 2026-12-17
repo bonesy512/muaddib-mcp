@@ -20,12 +20,14 @@ import { registerTools } from "./tools.js";
 export interface ValidateCliArgs {
   mock: boolean;
   json: boolean;
+  diff: boolean;
 }
 
 export function parseValidateArgs(args: readonly string[]): ValidateCliArgs {
   return {
     mock: args.includes("--mock"),
     json: args.includes("--json"),
+    diff: args.includes("--diff"),
   };
 }
 

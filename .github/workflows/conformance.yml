@@ -1,0 +1,40 @@
+name: Conformance Report
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  preflight-conformance:
+    name: Preflight & Conformance Report
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Run preflight and generate test + conformance report
+        run: |
+          mkdir -p "${RUNNER_TEMP}/conformance-report"
+          node scripts/preflight.mjs --report-dir "${RUNNER_TEMP}/conformance-report"
+      - name: Publish test + conformance job summary
+        if: always()
+        run: |
+          if [ -f "${RUNNER_TEMP}/conformance-report/conformance-report.md" ]; then
+            cat "${RUNNER_TEMP}/conformance-report/conformance-report.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload conformance report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: conformance-report
+          path: |
+            ${{ runner.temp }}/conformance-report/conformance-report.md
+            ${{ runner.temp }}/conformance-report/conformance-report.json
+          if-no-files-found: warn
+          retention-days: 30

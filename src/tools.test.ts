@@ -59,6 +59,14 @@ import {
 import { evaluateSafeToLogOff } from "./logoff.js";
 import { rankMaterialComparisons } from "./materials.js";
 import {
+  MANUAL_SNAPSHOT_UPDATE_COMMAND,
+  diffOfficialInventories,
+  formatInventoryDiffReport,
+  parseAvailableCommandsInventory,
+  parseOfficialToolsSnapshot,
+  runValidateDiff,
+} from "./patch-diff.js";
+import {
   createPluginContext,
   inspectPlugins,
   isPluginsEnabled,
@@ -6505,10 +6513,11 @@ describe("Muad'Dib V2 action tools (design-gated & safety-first)", () => {
 
 describe("Muad'Dib sprint: validate harness, get_briefing, and i18n strings", () => {
   it("validate --mock runs all 19 read-only tools once, checks downstream shapes, and passes cleanly", async () => {
-    assert.deepEqual(parseValidateArgs([]), { mock: false, json: false });
+    assert.deepEqual(parseValidateArgs([]), { mock: false, json: false, diff: false });
     assert.deepEqual(parseValidateArgs(["--mock", "--json"]), {
       mock: true,
       json: true,
+      diff: false,
     });
 
     const report = await runValidate({ mock: true });
@@ -7729,6 +7738,325 @@ describe("Muad'Dib navigator intelligence stride (risk_forecast, loot_triage, re
       );
     } finally {
       await harness.close();
+    }
+  });
+});
+
+describe("Muad'Dib live-ops prep stride (validate --diff patch-day adapter)", () => {
+  it("parseValidateArgs parses --diff alongside --mock and --json", () => {
+    assert.deepEqual(parseValidateArgs([]), { mock: false, json: false, diff: false });
+    assert.deepEqual(parseValidateArgs(["--diff"]), { mock: false, json: false, diff: true });
+    assert.deepEqual(parseValidateArgs(["--diff", "--mock", "--json"]), {
+      mock: true,
+      json: true,
+      diff: true,
+    });
+  });
+
+  it("runValidateDiff --mock parses full docs/official-tools.md snapshot (301 tools) with zero drift", async () => {
+    const report = await runValidateDiff({ mock: true });
+    assert.equal(report.ok, true);
+    assert.equal(report.drift_detected, false);
+    assert.equal(report.connect_error, null);
+    assert.equal(report.snapshot_tool_count, 301);
+    assert.equal(report.downstream_tool_count, 301);
+    assert.equal(report.compared_mcp_meta, true);
+    assert.deepEqual(report.summary, {
+      added: 0,
+      removed: 0,
+      scope_moves: 0,
+      changed: 0,
+      allowlist_impacted: 0,
+      action_allowlist_impacted: 0,
+    });
+    const text = formatInventoryDiffReport(report);
+    assert.match(text, /\[PASS\] Zero tool inventory drift/);
+  });
+
+  it("runValidateDiff detects added, removed, scope moves, and changed schemas, flags allowlist impact, and never writes snapshot", async () => {
+    const sampleSnapshotMd = [
+      "# Official Snapshot",
+      "Snapshot generated on 2026-12-16.",
+      "## Full Tool Inventory by Scope",
+      "",
+      "### Scope: `observe` (2 tools)",
+      "",
+      "#### `get_vitals`",
+      "",
+      "**Scope:** `observe` | **Group:** `ship`",
+      "",
+      "**Input Schema:**",
+      "",
+      "```json",
+      JSON.stringify({
+        type: "object",
+        properties: { character: { type: "string" } },
+      }),
+      "```",
+      "",
+      "#### `get_temperature`",
+      "",
+      "**Scope:** `observe` | **Group:** `ship`",
+      "",
+      "**Input Schema:**",
+      "",
+      "```json",
+      JSON.stringify({
+        type: "object",
+        properties: { character: { type: "string" } },
+      }),
+      "```",
+      "",
+      "### Scope: `industry` (1 tools)",
+      "",
+      "#### `start_job`",
+      "",
+      "**Scope:** `industry` | **Group:** `industry`",
+      "",
+      "**Input Schema:**",
+      "",
+      "```json",
+      JSON.stringify({
+        type: "object",
+        properties: {
+          module_id: { type: "integer" },
+          recipe_id: { type: "integer" },
+        },
+        required: ["module_id", "recipe_id"],
+      }),
+      "```",
+      "",
+      "### Scope: `mcp-meta` (1 tools)",
+      "",
+      "#### `use_character`",
+      "",
+      "**Scope:** `mcp-meta`",
+      "",
+      "**Input Schema:**",
+      "",
+      "```json",
+      JSON.stringify({
+        type: "object",
+        properties: { character: { type: "string" } },
+      }),
+      "```",
+    ].join("\n");
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "muaddib-diff-test-"));
+    const snapFile = path.join(tmpDir, "official-tools.md");
+    fs.writeFileSync(snapFile, sampleSnapshotMd, "utf8");
+
+    const calledTools: string[] = [];
+    const mockDownstream = {
+      async connect() {},
+      async callTool<T = unknown>(name: string): Promise<T> {
+        calledTools.push(name);
+        return {
+          commands: [
+            // get_vitals: parameter added + type changed
+            { command: "get_vitals", scope: "observe", group: "ship", wallet_when: false },
+            // get_temperature: REMOVED (missing from downstream!)
+            // start_job: SCOPE MOVED from industry -> ship + wallet_when flipped!
+            { command: "start_job", scope: "ship", group: "industry", wallet_when: true },
+            // brand_new_tool: ADDED in observe
+            { command: "brand_new_tool", scope: "observe", group: "scan", wallet_when: false },
+          ],
+        } as T;
+      },
+      async listTools() {
+        return [
+          {
+            name: "get_vitals",
+            inputSchema: {
+              type: "object",
+              properties: {
+                character: { type: "integer" },
+                include_thermal: { type: "boolean" },
+              },
+              required: ["include_thermal"],
+            },
+          },
+          {
+            name: "start_job",
+            inputSchema: {
+              type: "object",
+              properties: {
+                module_id: { type: "integer" },
+                recipe_id: { type: "integer" },
+              },
+              required: ["module_id", "recipe_id"],
+            },
+          },
+          {
+            name: "brand_new_tool",
+            inputSchema: { type: "object", properties: {} },
+          },
+          {
+            name: "use_character",
+            inputSchema: {
+              type: "object",
+              properties: { character: { type: "string" } },
+            },
+          },
+        ];
+      },
+      async close() {},
+    };
+
+    try {
+      const report = await runValidateDiff({
+        snapshotPath: snapFile,
+        downstream: mockDownstream,
+      });
+
+      // Drift forces ok: false (CLI exits nonzero).
+      assert.equal(report.ok, false);
+      assert.equal(report.drift_detected, true);
+      assert.equal(report.summary.added, 1);
+      assert.equal(report.summary.removed, 1);
+      assert.equal(report.summary.scope_moves, 1);
+      assert.equal(report.summary.changed, 2); // get_vitals schema + start_job wallet_when
+      assert.equal(report.summary.allowlist_impacted, 2); // get_vitals + get_temperature
+      assert.equal(report.summary.action_allowlist_impacted, 1); // start_job
+
+      assert.equal(report.added[0].name, "brand_new_tool");
+      assert.equal(report.added[0].scope, "observe");
+
+      assert.equal(report.removed[0].name, "get_temperature");
+      assert.equal(report.removed[0].allowlisted, true);
+
+      assert.equal(report.scope_moves[0].name, "start_job");
+      assert.equal(report.scope_moves[0].from_scope, "industry");
+      assert.equal(report.scope_moves[0].to_scope, "ship");
+      assert.equal(report.scope_moves[0].action_allowlisted, true);
+
+      const vitalsChange = report.changed.find((c) => c.name === "get_vitals");
+      assert.ok(vitalsChange);
+      assert.equal(vitalsChange.allowlisted, true);
+      assert.ok(vitalsChange.changes.some((ch) => ch.includes("include_thermal")));
+      assert.ok(vitalsChange.changes.some((ch) => ch.includes("type changed")));
+
+      // Only allowlisted available_commands was invoked.
+      assert.deepEqual(calledTools, ["available_commands"]);
+      assert.equal(calledTools.every((t) => isAllowedDownstreamTool(t)), true);
+
+      // Formatter reports drift and manual-only update command, and snapshot file is untouched.
+      const formatted = formatInventoryDiffReport(report);
+      assert.match(formatted, /Patch-Day Drift DETECTED/);
+      assert.match(formatted, /READ-ALLOWLIST IMPACT/);
+      assert.match(formatted, /ACTION-ALLOWLIST IMPACT/);
+      assert.ok(formatted.includes(MANUAL_SNAPSHOT_UPDATE_COMMAND));
+      assert.equal(fs.readFileSync(snapFile, "utf8"), sampleSnapshotMd);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("available_commands-only diff skips mcp-meta without false removals and parses object-map/split shapes", () => {
+    const snap = parseOfficialToolsSnapshot(
+      [
+        "### Scope: `observe` (1 tools)",
+        "#### `get_vitals`",
+        "**Scope:** `observe` | **Group:** `ship`",
+        "**Input Schema:**",
+        "```json",
+        '{"type":"object","properties":{}}',
+        "```",
+        "### Scope: `mcp-meta` (1 tools)",
+        "#### `use_character`",
+        "**Scope:** `mcp-meta`",
+        "**Input Schema:**",
+        "```json",
+        '{"type":"object","properties":{}}',
+        "```",
+      ].join("\n"),
+      "fixture.md",
+    );
+
+    const parsedMap = parseAvailableCommandsInventory({
+      commands: {
+        get_vitals: { scope: "observe", group: "ship" },
+      },
+    });
+    assert.equal(parsedMap.size, 1);
+
+    const splitParsed = parseAvailableCommandsInventory({
+      available: [{ command: "get_vitals", scope: "observe", group: "ship" }],
+      unavailable: [{ command: "warp_to", scope: "nav", group: "nav" }],
+    });
+    assert.equal(splitParsed.size, 2);
+
+    const entries = new Map([
+      [
+        "get_vitals",
+        {
+          name: "get_vitals",
+          scope: "observe",
+          group: "ship",
+          has_group: true,
+          wallet_when: false,
+          schema: null,
+          source: "available_commands" as const,
+        },
+      ],
+    ]);
+
+    const report = diffOfficialInventories(snap, entries, {
+      mode: "live",
+      sourcesUsed: ["available_commands"],
+      comparedMcpMeta: false,
+    });
+    assert.equal(report.ok, true);
+    assert.equal(report.removed.length, 0);
+  });
+
+  it("DownstreamClient.listTools discovers tool schemas read-only over MCP without bypassing callTool allowlist", async () => {
+    const mockServer = new McpServer({
+      name: "mock-official-mcp",
+      version: "1.0.0",
+    });
+    mockServer.registerTool(
+      "get_vitals",
+      {
+        description: "Ship vitals",
+        inputSchema: { character: z.string().optional() },
+      },
+      async () => ({ content: [{ type: "text", text: "{}" }] }),
+    );
+    mockServer.registerTool(
+      "self_destruct",
+      {
+        description: "Destructive command",
+        inputSchema: {},
+      },
+      async () => ({ content: [{ type: "text", text: "{}" }] }),
+    );
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await mockServer.connect(serverTransport);
+
+    const downstream = new DownstreamClient({ transport: clientTransport });
+    try {
+      await downstream.connect();
+      const listed = await downstream.listTools();
+      assert.deepEqual(
+        listed.map((t) => t.name).sort(),
+        ["get_vitals", "self_destruct"],
+      );
+      const vitalsMeta = listed.find((t) => t.name === "get_vitals");
+      assert.ok(vitalsMeta?.inputSchema);
+
+      // Even though self_destruct appeared in listTools metadata, callTool still blocks it.
+      await assert.rejects(
+        () => downstream.callTool("self_destruct"),
+        (err: unknown) =>
+          err instanceof BridgeError &&
+          err.code === "permission_denied" &&
+          err.retryable === false,
+      );
+    } finally {
+      await downstream.close();
+      await mockServer.close();
     }
   });
 });

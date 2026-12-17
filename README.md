@@ -1,6 +1,7 @@
 # Muad'Dib (`muaddib-mcp`)
 
 [![CI](https://github.com/bonesy512/muaddib-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/bonesy512/muaddib-mcp/actions/workflows/ci.yml)
+[![Conformance](https://github.com/bonesy512/muaddib-mcp/actions/workflows/conformance.yml/badge.svg)](https://github.com/bonesy512/muaddib-mcp/actions/workflows/conformance.yml)
 [![Release Candidate](https://img.shields.io/badge/release-1.0.0--rc.3-blue.svg)](./CHANGELOG.md)
 [![npm version](https://img.shields.io/npm/v/muaddib-mcp.svg)](https://www.npmjs.com/package/muaddib-mcp)
 <!-- Release candidate 1.0.0-rc.3 (not yet published to npm; the npm badge activates upon first npm publish). -->
@@ -137,7 +138,7 @@ node dist/index.js doctor
 
 It checks in order that `ghostprotocol.exe` exists, the game client and character are running, the `observe` pairing succeeds, and a ship is boarded, exiting `0` only if all checks pass, and also reports opt-in local journal, plugin, and v2 action pairing states.
 
-### Boarded-Ship Validation (`validate`)
+### Boarded-Ship Validation (`validate`) & Patch-Day Drift (`validate --diff`)
 
 When you are boarded in space, run the one-command read-only checklist to invoke every read-only tool once, print each tool's pass/fail status and response keys, verify zero forbidden identity/coordinate leaks, and flag any downstream shape drift against [docs/official-tools.md](./docs/official-tools.md):
 
@@ -147,6 +148,21 @@ node dist/index.js validate
 
 # Preview against offline mock fixtures (or add --json for structured output):
 node dist/index.js validate --mock
+
+# Patch-day adapter: compare live downstream tool inventory against docs/official-tools.md
+# (reports added/removed/changed tools & scope moves; exits nonzero on drift; never writes files):
+node dist/index.js validate --diff
+node dist/index.js validate --diff --mock
+```
+
+Refreshing [docs/official-tools.md](./docs/official-tools.md) after an EVE Frontier patch is **manual only** (never run automatically by `validate`, `preflight`, or CI). After reviewing `validate --diff` output and updating any impacted allowlist/bridge logic:
+
+```bash
+# Dry-run preview (default, writes nothing):
+node scripts/update-official-snapshot.mjs
+
+# Manual snapshot write (only after reviewing drift):
+node scripts/update-official-snapshot.mjs --write
 ```
 
 ### Watch Mode (`watch`)
