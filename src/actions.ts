@@ -359,14 +359,26 @@ function isJobFailed(job: Record<string, unknown> | null | undefined): string | 
 /**
  * Selects ONLY non-fuel (`is_fuel !== true`) cargo stack IDs that satisfy a
  * craft step's inputs. Guarantees fuel stacks are NEVER passed to `start_job`.
+ *
+ * - Exact `type_id` (non-null) path: matches stacks with that `type_id`,
+ *   selecting largest stacks first (unchanged).
+ * - Trait-based (`type_id === null` with `qualifying_types`): matches non-fuel
+ *   stacks whose `type_id` is in `qualifying_types`, preferring the smallest
+ *   single sufficient stack first, then the smallest sufficient same-`type_id`
+ *   stack group if no single stack covers `required`. Refuses safely when no
+ *   qualifying non-fuel stack exists or total quantity is short.
  */
-function selectNonFuelItemIdsForStep(
+export function selectNonFuelItemIdsForStep(
   cargoItems: RawCargoItem[],
   stepInputs: CraftPlan["steps"][number]["inputs"],
 ): { ok: true; itemIds: Array<number | string> } | { ok: false; reason: string } {
   const nonFuel = cargoItems.filter((item) => item.is_fuel !== true);
   const selectedIds: Array<number | string> = [];
   const seenIds = new Set<string>();
+  const remainingByItemId = new Map<string, number>();
+  for (const item of nonFuel) {
+    remainingByItemId.set(String(item.item_id), finiteNum(item.quantity) ?? 0);
+  }
 
   for (const input of stepInputs) {
     const req = input.required;
@@ -377,6 +389,123 @@ function selectNonFuelItemIdsForStep(
       };
     }
 
+    const qualifyingTypes =
+      input.type_id === null &&
+      Array.isArray(input.qualifying_types) &&
+      input.qualifying_types.length > 0
+        ? input.qualifying_types
+        : null;
+
+    if (qualifyingTypes) {
+      const qualifyingIds = new Set<number>();
+      for (const qt of qualifyingTypes) {
+        if (typeof qt.type_id === "number" && Number.isFinite(qt.type_id)) {
+          qualifyingIds.add(qt.type_id);
+        }
+      }
+
+      if (qualifyingIds.size === 0) {
+        return {
+          ok: false,
+          reason: `Step input "${input.name}" has no valid qualifying_types type_id entries; refusing to execute.`,
+        };
+      }
+
+      const candidates = nonFuel
+        .map((stack) => ({
+          stack,
+          avail: remainingByItemId.get(String(stack.item_id)) ?? 0,
+        }))
+        .filter(
+          (entry) =>
+            typeof entry.stack.type_id === "number" &&
+            qualifyingIds.has(entry.stack.type_id) &&
+            entry.avail > 0,
+        );
+
+      // 1. Prefer the smallest single non-fuel stack that alone covers `req`.
+      const singleSufficient = candidates
+        .filter((entry) => entry.avail >= req)
+        .sort((a, b) => {
+          if (a.avail !== b.avail) return a.avail - b.avail;
+          return String(a.stack.item_id).localeCompare(String(b.stack.item_id));
+        });
+
+      if (singleSufficient.length > 0) {
+        const chosen = singleSufficient[0];
+        const key = String(chosen.stack.item_id);
+        if (!seenIds.has(key)) {
+          seenIds.add(key);
+          selectedIds.push(chosen.stack.item_id);
+        }
+        remainingByItemId.set(key, Math.max(0, chosen.avail - req));
+        continue;
+      }
+
+      // 2. Otherwise, check same-type_id non-fuel groups that sum to >= req,
+      // picking the smallest sufficient group and its smallest stacks first.
+      const byTypeId = new Map<number, typeof candidates>();
+      for (const entry of candidates) {
+        const tid = entry.stack.type_id as number;
+        const list = byTypeId.get(tid) ?? [];
+        list.push(entry);
+        byTypeId.set(tid, list);
+      }
+
+      const sufficientGroups = [...byTypeId.entries()]
+        .map(([typeId, list]) => ({
+          typeId,
+          list,
+          total: list.reduce((sum, e) => sum + e.avail, 0),
+        }))
+        .filter((g) => g.total >= req)
+        .sort((a, b) => {
+          if (a.total !== b.total) return a.total - b.total;
+          return a.typeId - b.typeId;
+        });
+
+      if (sufficientGroups.length > 0) {
+        const group = sufficientGroups[0];
+        const ordered = [...group.list].sort((a, b) => {
+          if (a.avail !== b.avail) return a.avail - b.avail;
+          return String(a.stack.item_id).localeCompare(String(b.stack.item_id));
+        });
+        let remaining = req;
+        for (const entry of ordered) {
+          if (remaining <= 0) break;
+          const key = String(entry.stack.item_id);
+          if (!seenIds.has(key)) {
+            seenIds.add(key);
+            selectedIds.push(entry.stack.item_id);
+          }
+          const take = Math.min(entry.avail, remaining);
+          remainingByItemId.set(key, Math.max(0, entry.avail - take));
+          remaining -= take;
+        }
+        continue;
+      }
+
+      // 3. Refuse safely: no qualifying non-fuel stack(s) satisfy `req`.
+      let bestNonFuelTotal = 0;
+      for (const list of byTypeId.values()) {
+        const total = list.reduce((sum, e) => sum + e.avail, 0);
+        if (total > bestNonFuelTotal) bestNonFuelTotal = total;
+      }
+      const hasFuelQualifying = cargoItems.some(
+        (c) =>
+          c.is_fuel === true &&
+          typeof c.type_id === "number" &&
+          qualifyingIds.has(c.type_id),
+      );
+      return {
+        ok: false,
+        reason: hasFuelQualifying
+          ? `Insufficient non-fuel qualifying material for "${input.name}" (need ${req}, have ${round1(bestNonFuelTotal)} non-fuel). Qualifying fuel stacks are strictly excluded and never consumed.`
+          : `Insufficient non-fuel qualifying material for "${input.name}" in cargo (need ${req}, have ${round1(bestNonFuelTotal)}).`,
+      };
+    }
+
+    // Exact type_id / name path (unchanged).
     const matching = nonFuel
       .filter((c) => {
         if (input.type_id !== null && typeof c.type_id === "number") {

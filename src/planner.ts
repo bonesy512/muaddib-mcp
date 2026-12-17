@@ -101,6 +101,7 @@ export interface PlanBlocker {
 export interface CraftStepInput {
   name: string;
   type_id: number | null;
+  qualifying_types?: PlannerQualifyingType[];
   required: number | null;
   from_cargo: number;
   produced: number;
@@ -795,6 +796,15 @@ export async function buildCraftPlan(
       }
 
       const requiredTotal = round3(perRun * runs);
+      const qualifyingTypes =
+        inputTypeId === null &&
+        Array.isArray(rawInput.qualifying_types) &&
+        rawInput.qualifying_types.length > 0
+          ? rawInput.qualifying_types.map((qt) => ({
+              type_id: qt.type_id,
+              type_name: qt.type_name,
+            }))
+          : undefined;
 
       // Resolve non-fuel holding (either exact type_id or best qualifying_type)
       let holding: NonFuelPoolEntry | undefined;
@@ -850,6 +860,7 @@ export async function buildCraftPlan(
         stepInputs.push({
           name: inputName,
           type_id: inputTypeId,
+          ...(qualifyingTypes ? { qualifying_types: qualifyingTypes } : {}),
           required: requiredTotal,
           from_cargo: fromCargo,
           produced: 0,
@@ -879,6 +890,7 @@ export async function buildCraftPlan(
         stepInputs.push({
           name: inputName,
           type_id: inputTypeId,
+          ...(qualifyingTypes ? { qualifying_types: qualifyingTypes } : {}),
           required: requiredTotal,
           from_cargo: fromCargo,
           produced: 0,
@@ -977,6 +989,7 @@ export async function buildCraftPlan(
       stepInputs.push({
         name: inputName,
         type_id: inputTypeId,
+        ...(qualifyingTypes ? { qualifying_types: qualifyingTypes } : {}),
         required: requiredTotal,
         from_cargo: fromCargo,
         produced: shortfall,

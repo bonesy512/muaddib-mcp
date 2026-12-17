@@ -21,6 +21,7 @@ import {
   runCraftAction,
   runMinePreview,
   runRaiseShieldAction,
+  selectNonFuelItemIdsForStep,
 } from "./actions.js";
 import { evaluateAdvice } from "./advise.js";
 import type { Bridge } from "./bridge.js";
@@ -36,6 +37,7 @@ import {
   GHOSTPROTOCOL_ARGS,
   assertAllowedDownstreamTool,
   buildGhostProtocolArgs,
+  detectDispatchModeFromToolNames,
   isAllowedDownstreamTool,
   mapDownstreamError,
   resolveProgramName,
@@ -88,7 +90,7 @@ import {
   parseSetupArgs,
   resolveDistIndexPath,
 } from "./setup.js";
-import { PLAN_CRAFT_MAX_DEPTH } from "./planner.js";
+import { PLAN_CRAFT_MAX_DEPTH, buildCraftPlan } from "./planner.js";
 import { computeStatusAlerts } from "./status.js";
 import {
   DEFAULT_LOCALE,
@@ -8057,6 +8059,673 @@ describe("Muad'Dib live-ops prep stride (validate --diff patch-day adapter)", ()
     } finally {
       await downstream.close();
       await mockServer.close();
+    }
+  });
+});
+
+describe("selectNonFuelItemIdsForStep qualifying_types stack selection", () => {
+  const opticTraitInput = {
+    name: "Any item carrying · Optical Transmission · Mineral Density",
+    type_id: null,
+    qualifying_types: [
+      { type_id: 1001, type_name: "Clear Quartz" },
+      { type_id: 1002, type_name: "Vitreous Silica" },
+    ],
+    required: 480,
+    from_cargo: 480,
+    produced: 0,
+    to_gather: 0,
+    unit: "kg",
+  };
+
+  it("trait input selects qualifying non-fuel stack with smallest sufficient stack first (and multi-stack same-type fallback)", () => {
+    const cargo = [
+      { item_id: "non-qual", type_id: 9999, type_name: "Iron Ore", quantity: 900, is_fuel: false },
+      { item_id: "q-small-short", type_id: 1001, type_name: "Clear Quartz", quantity: 200, is_fuel: false },
+      { item_id: "q-big", type_id: 1002, type_name: "Vitreous Silica", quantity: 1500, is_fuel: false },
+      { item_id: "q-smallest-fit", type_id: 1001, type_name: "Clear Quartz", quantity: 520, is_fuel: false },
+    ];
+
+    const res = selectNonFuelItemIdsForStep(cargo, [opticTraitInput]);
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.deepEqual(res.itemIds, ["q-smallest-fit"]);
+    }
+
+    // Multi-stack same-type fallback when no single stack reaches 480:
+    // type 1001 sums to 550 (250 + 300) < type 1002 sum 800 (400 + 400).
+    const splitCargo = [
+      { item_id: "b1", type_id: 1002, type_name: "Vitreous Silica", quantity: 400, is_fuel: false },
+      { item_id: "b2", type_id: 1002, type_name: "Vitreous Silica", quantity: 400, is_fuel: false },
+      { item_id: "a2", type_id: 1001, type_name: "Clear Quartz", quantity: 300, is_fuel: false },
+      { item_id: "a1", type_id: 1001, type_name: "Clear Quartz", quantity: 250, is_fuel: false },
+    ];
+    const splitRes = selectNonFuelItemIdsForStep(splitCargo, [opticTraitInput]);
+    assert.equal(splitRes.ok, true);
+    if (splitRes.ok) {
+      assert.deepEqual(splitRes.itemIds, ["a1", "a2"]);
+    }
+  });
+
+  it("fuel stack in qualifying_types is strictly excluded (falls back to non-fuel or refuses)", () => {
+    const cargoWithFuelAndNonFuel = [
+      { item_id: "fuel-500", type_id: 1001, type_name: "Clear Quartz", quantity: 500, is_fuel: true },
+      { item_id: "nonfuel-700", type_id: 1002, type_name: "Vitreous Silica", quantity: 700, is_fuel: false },
+    ];
+
+    const res = selectNonFuelItemIdsForStep(cargoWithFuelAndNonFuel, [opticTraitInput]);
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.deepEqual(res.itemIds, ["nonfuel-700"]);
+    }
+
+    const fuelOnlyCargo = [
+      { item_id: "fuel-5000", type_id: 1001, type_name: "Clear Quartz", quantity: 5000, is_fuel: true },
+    ];
+    const refused = selectNonFuelItemIdsForStep(fuelOnlyCargo, [opticTraitInput]);
+    assert.equal(refused.ok, false);
+    if (!refused.ok) {
+      assert.match(refused.reason, /fuel stacks are strictly excluded/i);
+    }
+  });
+
+  it("refuses safely when no qualifying stack exists or quantity is short", () => {
+    const shortCargo = [
+      { item_id: "q-short", type_id: 1001, type_name: "Clear Quartz", quantity: 300, is_fuel: false },
+    ];
+    const shortRes = selectNonFuelItemIdsForStep(shortCargo, [opticTraitInput]);
+    assert.equal(shortRes.ok, false);
+    if (!shortRes.ok) {
+      assert.match(shortRes.reason, /need 480/);
+    }
+
+    const noQualCargo = [
+      { item_id: "other", type_id: 7777, type_name: "Common Rock", quantity: 2000, is_fuel: false },
+    ];
+    const noQualRes = selectNonFuelItemIdsForStep(noQualCargo, [opticTraitInput]);
+    assert.equal(noQualRes.ok, false);
+
+    // Separate qualifying types that individually fall short must not be mixed.
+    const mixedShortCargo = [
+      { item_id: "t1", type_id: 1001, type_name: "Clear Quartz", quantity: 300, is_fuel: false },
+      { item_id: "t2", type_id: 1002, type_name: "Vitreous Silica", quantity: 250, is_fuel: false },
+    ];
+    const mixedRes = selectNonFuelItemIdsForStep(mixedShortCargo, [opticTraitInput]);
+    assert.equal(mixedRes.ok, false);
+  });
+
+  it("exact type_id selection path remains unchanged (largest matching non-fuel stack first)", () => {
+    const exactInput = {
+      name: "Structural Plate",
+      type_id: 98214,
+      required: 500,
+      from_cargo: 500,
+      produced: 0,
+      to_gather: 0,
+      unit: "count",
+    };
+    const cargo = [
+      { item_id: "plate-fuel", type_id: 98214, type_name: "Structural Plate", quantity: 9999, is_fuel: true },
+      { item_id: "plate-small", type_id: 98214, type_name: "Structural Plate", quantity: 400, is_fuel: false },
+      { item_id: "plate-large", type_id: 98214, type_name: "Structural Plate", quantity: 600, is_fuel: false },
+    ];
+
+    const res = selectNonFuelItemIdsForStep(cargo, [exactInput]);
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.deepEqual(res.itemIds, ["plate-large"]);
+    }
+
+    const shortExact = selectNonFuelItemIdsForStep(
+      [{ item_id: "plate-small", type_id: 98214, type_name: "Structural Plate", quantity: 400, is_fuel: false }],
+      [exactInput],
+    );
+    assert.equal(shortExact.ok, false);
+  });
+
+  it("buildCraftPlan propagates qualifying_types so confirmed runCraftAction executes trait recipe with smallest sufficient non-fuel stack", async () => {
+    const catalog = {
+      facilities: [
+        {
+          facility: { module_id: 700, name: "Emergency Printer", online: true },
+          recipes: [
+            {
+              recipe_id: 70,
+              name: "Optic",
+              kind: "print",
+              run_seconds: 10,
+              inputs_per_run: [
+                {
+                  index: 0,
+                  name: "Any item carrying · Optical Transmission · Mineral Density",
+                  type_id: null,
+                  qualifying_types: [
+                    { type_id: 1001, type_name: "Clear Quartz" },
+                    { type_id: 1002, type_name: "Vitreous Silica" },
+                  ],
+                  per_run: 480,
+                  unit: "kg",
+                },
+              ],
+              outputs_per_run: [
+                { index: 0, name: "Optic", type_id: 98216, per_run: 12, unit: "units" },
+              ],
+            },
+          ],
+        },
+      ],
+      cargo: [
+        { item_id: 901, type_id: 1001, type_name: "Clear Quartz", quantity: 500, unit: "kg", is_fuel: true },
+        { item_id: 902, type_id: 1002, type_name: "Vitreous Silica", quantity: 1400, unit: "kg", is_fuel: false },
+        { item_id: 903, type_id: 1001, type_name: "Clear Quartz", quantity: 600, unit: "kg", is_fuel: false },
+      ],
+    };
+
+    const plan = await buildCraftPlan(catalog, "Optic", 1);
+    assert.equal(plan.found, true);
+    assert.equal(plan.steps.length, 1);
+    assert.deepEqual(plan.steps[0].inputs[0].qualifying_types, [
+      { type_id: 1001, type_name: "Clear Quartz" },
+      { type_id: 1002, type_name: "Vitreous Silica" },
+    ]);
+
+    let industryPoll = 0;
+    const readBridge: Bridge = {
+      async connect() {},
+      async capabilities() {
+        return [];
+      },
+      async request<T>(method: string): Promise<T> {
+        if (method === "plan_craft") return plan as T;
+        throw new BridgeError("capability_unavailable", `Unexpected ${method}`);
+      },
+      async callAllowlistedDownstream<T>(toolName: string): Promise<T> {
+        if (toolName === "get_vitals") {
+          return {
+            hull_hp: 2000,
+            hull_damage: 0,
+            fuel: 1800,
+            fuel_capacity: 2000,
+            fuel_minutes_left: 4000,
+          } as T;
+        }
+        if (toolName === "get_temperature") {
+          return { internal: 10, external: 10, overheat_at: 500, state: "frozen" } as T;
+        }
+        if (toolName === "list_targets") {
+          return { attacking_me: [], targeted_by: [], locked: [], locking: [] } as T;
+        }
+        if (toolName === "list_industry") {
+          industryPoll++;
+          return {
+            modules: [
+              {
+                module_id: 700,
+                name: "Emergency Printer",
+                online: true,
+                job: industryPoll === 1 ? null : { state: "ready" },
+              },
+            ],
+          } as T;
+        }
+        if (toolName === "list_cargo") {
+          return { items: catalog.cargo } as T;
+        }
+        throw new BridgeError("capability_unavailable", `Unexpected ${toolName}`);
+      },
+    };
+
+    const innerCaller = new MockActionCaller();
+    const actionCalls: Array<{ tool: string; args: Record<string, unknown> }> = [];
+    const actionCaller = {
+      async connect() {
+        await innerCaller.connect();
+      },
+      async close() {
+        await innerCaller.close();
+      },
+      async callActionTool<T = unknown>(
+        tool: string,
+        args: Record<string, unknown> = {},
+      ): Promise<T> {
+        actionCalls.push({ tool, args });
+        return innerCaller.callActionTool<T>(tool, args);
+      },
+    };
+
+    const res = await runCraftAction(
+      readBridge,
+      actionCaller,
+      { target: "Optic", quantity: 1, confirm: true },
+      { pollIntervalMs: 1, maxPollsPerStep: 5, sleep: async () => {} },
+    );
+
+    assert.equal(res.mode, "executed");
+    assert.equal(res.executed, true);
+    assert.equal(res.fuel_stacks_consumed, 0);
+    const startCall = actionCalls.find((c) => c.tool === "start_job");
+    assert.ok(startCall);
+    // Selects item_id 903 (non-fuel 600 kg) over fuel 901 (500 kg) and larger non-fuel 902 (1400 kg).
+    assert.deepEqual(startCall.args.item_ids, [903]);
+  });
+});
+
+describe("Downstream compact-mode auto-detection & pre-dispatch enforcement", () => {
+  function createCompactServer(
+    onDispatch: (name: string, params: Record<string, unknown>) => {
+      payload?: unknown;
+      isError?: boolean;
+      errorText?: string;
+    },
+  ) {
+    const server = new McpServer({
+      name: "mock-compact-ghostprotocol",
+      version: "1.0.0",
+    });
+    server.registerTool(
+      "find_commands",
+      { description: "Find commands", inputSchema: {} },
+      async () => ({ content: [{ type: "text", text: "{}" }] }),
+    );
+    server.registerTool(
+      "describe_command",
+      { description: "Describe command", inputSchema: { name: z.string() } },
+      async () => ({ content: [{ type: "text", text: "{}" }] }),
+    );
+    server.registerTool(
+      "call_command",
+      {
+        description: "Run one command",
+        inputSchema: {
+          name: z.string(),
+          params: z.record(z.unknown()).optional(),
+        },
+      },
+      async ({ name, params }: { name: string; params?: Record<string, unknown> }) => {
+        const res = onDispatch(name, params ?? {});
+        if (res.isError) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: res.errorText ?? '{"code":"refused"}' }],
+          };
+        }
+        return {
+          content: [{ type: "text", text: JSON.stringify(res.payload ?? {}) }],
+        };
+      },
+    );
+    return server;
+  }
+
+  it("detectDispatchModeFromToolNames distinguishes compact vs direct and hybrid servers", () => {
+    assert.equal(
+      detectDispatchModeFromToolNames([
+        "find_commands",
+        "describe_command",
+        "call_command",
+        "wait_for_event",
+        "use_character",
+        "pilot_task",
+        "pilot_task_status",
+        "pilot_task_stop",
+      ]),
+      "compact",
+    );
+    assert.equal(detectDispatchModeFromToolNames(["call_command"]), "compact");
+    assert.equal(
+      detectDispatchModeFromToolNames(["call_command", "get_vitals"]),
+      "direct",
+    );
+    assert.equal(
+      detectDispatchModeFromToolNames(["get_vitals", "list_objectives"]),
+      "direct",
+    );
+    assert.equal(detectDispatchModeFromToolNames([]), "direct");
+  });
+
+  it("compact dispatch routes allowlisted DownstreamClient and ActionDownstreamClient calls via call_command({name, params}) and caches mode per connection", async () => {
+    const readDispatches: Array<{ name: string; params: Record<string, unknown> }> = [];
+    const readServer = createCompactServer((name, params) => {
+      readDispatches.push({ name, params });
+      return { payload: { hull_hp: 1000, hull_damage: 0 } };
+    });
+    const [readClientTransport, readServerTransport] =
+      InMemoryTransport.createLinkedPair();
+    await readServer.connect(readServerTransport);
+
+    const readClient = new DownstreamClient({ transport: readClientTransport });
+    try {
+      assert.equal(readClient.getDispatchMode(), null);
+      await readClient.connect();
+      assert.equal(readClient.getDispatchMode(), "compact");
+
+      const vitals = await readClient.callTool<{ hull_hp: number }>("get_vitals", {
+        character: "pilot",
+      });
+      assert.equal(vitals.hull_hp, 1000);
+      assert.deepEqual(readDispatches, [
+        { name: "get_vitals", params: { character: "pilot" } },
+      ]);
+    } finally {
+      await readClient.close();
+      assert.equal(readClient.getDispatchMode(), null);
+      await readServer.close();
+    }
+
+    const actionDispatches: Array<{ name: string; params: Record<string, unknown> }> = [];
+    const actionServer = createCompactServer((name, params) => {
+      actionDispatches.push({ name, params });
+      if (name === "available_commands") {
+        return { payload: { commands: [] } };
+      }
+      return { payload: { started: true, runs: params.runs } };
+    });
+    const [actionClientTransport, actionServerTransport] =
+      InMemoryTransport.createLinkedPair();
+    await actionServer.connect(actionServerTransport);
+
+    const actionClient = new ActionDownstreamClient({
+      transport: actionClientTransport,
+    });
+    try {
+      assert.equal(actionClient.getDispatchMode(), null);
+      await actionClient.connect();
+      assert.equal(actionClient.getDispatchMode(), "compact");
+
+      await actionClient.probeActionPairing("available_commands", {
+        only_available: true,
+      });
+      const started = await actionClient.callActionTool<{ started: boolean; runs: number }>(
+        "start_job",
+        { module_id: 700, recipe_id: 70, runs: 1, item_ids: [903] },
+      );
+      assert.equal(started.started, true);
+      assert.equal(started.runs, 1);
+      assert.deepEqual(actionDispatches, [
+        { name: "available_commands", params: { only_available: true } },
+        {
+          name: "start_job",
+          params: { module_id: 700, recipe_id: 70, runs: 1, item_ids: [903] },
+        },
+      ]);
+    } finally {
+      await actionClient.close();
+      assert.equal(actionClient.getDispatchMode(), null);
+      await actionServer.close();
+    }
+  });
+
+  it("direct dispatch invokes direct game tools directly on both DownstreamClient and ActionDownstreamClient", async () => {
+    const directCalls: string[] = [];
+    const server = new McpServer({
+      name: "mock-direct-ghostprotocol",
+      version: "1.0.0",
+    });
+    server.registerTool(
+      "get_vitals",
+      { description: "Vitals", inputSchema: {} },
+      async () => {
+        directCalls.push("get_vitals");
+        return { content: [{ type: "text", text: JSON.stringify({ hull_hp: 900 }) }] };
+      },
+    );
+    server.registerTool(
+      "start_job",
+      {
+        description: "Start job",
+        inputSchema: {
+          module_id: z.number(),
+          recipe_id: z.number(),
+          runs: z.number(),
+        },
+      },
+      async () => {
+        directCalls.push("start_job");
+        return { content: [{ type: "text", text: JSON.stringify({ started: true }) }] };
+      },
+    );
+    // Even if call_command is also present on a hybrid server, direct tools present => direct mode.
+    server.registerTool(
+      "call_command",
+      { description: "Hybrid proxy", inputSchema: { name: z.string() } },
+      async () => {
+        directCalls.push("call_command");
+        return { content: [{ type: "text", text: "{}" }] };
+      },
+    );
+
+    const [c1, s1] = InMemoryTransport.createLinkedPair();
+    await server.connect(s1);
+    const readClient = new DownstreamClient({ transport: c1 });
+    try {
+      await readClient.connect();
+      assert.equal(readClient.getDispatchMode(), "direct");
+      const v = await readClient.callTool<{ hull_hp: number }>("get_vitals");
+      assert.equal(v.hull_hp, 900);
+      assert.deepEqual(directCalls, ["get_vitals"]);
+    } finally {
+      await readClient.close();
+      await server.close();
+    }
+
+    const actionDirectCalls: string[] = [];
+    const actionServer = new McpServer({
+      name: "mock-direct-actions",
+      version: "1.0.0",
+    });
+    actionServer.registerTool(
+      "start_job",
+      {
+        description: "Start job",
+        inputSchema: { module_id: z.number(), recipe_id: z.number(), runs: z.number() },
+      },
+      async () => {
+        actionDirectCalls.push("start_job");
+        return { content: [{ type: "text", text: JSON.stringify({ started: true }) }] };
+      },
+    );
+    const [c2, s2] = InMemoryTransport.createLinkedPair();
+    await actionServer.connect(s2);
+    const actionClient = new ActionDownstreamClient({ transport: c2 });
+    try {
+      await actionClient.connect();
+      assert.equal(actionClient.getDispatchMode(), "direct");
+      const out = await actionClient.callActionTool<{ started: boolean }>("start_job", {
+        module_id: 1,
+        recipe_id: 2,
+        runs: 1,
+      });
+      assert.equal(out.started, true);
+      assert.deepEqual(actionDirectCalls, ["start_job"]);
+    } finally {
+      await actionClient.close();
+      await actionServer.close();
+    }
+  });
+
+  it("permanently banned tools are refused in compact mode WITHOUT dispatching to call_command", async () => {
+    const readDispatches: string[] = [];
+    const readServer = createCompactServer((name) => {
+      readDispatches.push(name);
+      return { payload: {} };
+    });
+    const [rc, rs] = InMemoryTransport.createLinkedPair();
+    await readServer.connect(rs);
+    const readClient = new DownstreamClient({ transport: rc });
+
+    const actionDispatches: string[] = [];
+    const actionServer = createCompactServer((name) => {
+      actionDispatches.push(name);
+      return { payload: {} };
+    });
+    const [ac, as] = InMemoryTransport.createLinkedPair();
+    await actionServer.connect(as);
+    const actionClient = new ActionDownstreamClient({ transport: ac });
+
+    try {
+      await readClient.connect();
+      await actionClient.connect();
+      assert.equal(readClient.getDispatchMode(), "compact");
+      assert.equal(actionClient.getDispatchMode(), "compact");
+
+      for (const banned of PERMANENTLY_BANNED_TOOLS) {
+        await assert.rejects(
+          () => readClient.callTool(banned, {}),
+          (err: unknown) =>
+            err instanceof BridgeError &&
+            err.code === "permission_denied" &&
+            err.retryable === false,
+        );
+        await assert.rejects(
+          () => actionClient.callActionTool(banned, {}),
+          (err: unknown) =>
+            err instanceof BridgeError &&
+            err.code === "permission_denied" &&
+            err.retryable === false,
+        );
+      }
+
+      assert.equal(readDispatches.length, 0);
+      assert.equal(actionDispatches.length, 0);
+    } finally {
+      await readClient.close();
+      await actionClient.close();
+      await readServer.close();
+      await actionServer.close();
+    }
+  });
+
+  it("allowlist refusals behave identically in compact and direct modes with zero dispatch (including blocking direct call_command calls)", async () => {
+    for (const mode of ["compact", "direct"] as const) {
+      const dispatched: string[] = [];
+      const server =
+        mode === "compact"
+          ? createCompactServer((name) => {
+              dispatched.push(name);
+              return { payload: {} };
+            })
+          : (() => {
+              const s = new McpServer({ name: "direct-allowlist-test", version: "1.0.0" });
+              for (const t of ["get_vitals", "warp_to", "give_money", "start_mining", "start_job"]) {
+                s.registerTool(t, { description: t, inputSchema: {} }, async () => {
+                  dispatched.push(t);
+                  return { content: [{ type: "text", text: "{}" }] };
+                });
+              }
+              return s;
+            })();
+
+      const [rc, rs] = InMemoryTransport.createLinkedPair();
+      await server.connect(rs);
+      const readClient = new DownstreamClient({ transport: rc });
+      try {
+        await readClient.connect();
+        assert.equal(readClient.getDispatchMode(), mode);
+        for (const blocked of ["warp_to", "give_money", "start_job", "call_command"]) {
+          await assert.rejects(
+            () => readClient.callTool(blocked, {}),
+            (err: unknown) =>
+              err instanceof BridgeError &&
+              err.code === "permission_denied" &&
+              err.retryable === false,
+          );
+        }
+        assert.equal(dispatched.length, 0, `readClient(${mode}) must not dispatch blocked tools`);
+      } finally {
+        await readClient.close();
+        await server.close();
+      }
+
+      const actionDispatched: string[] = [];
+      const actionServer =
+        mode === "compact"
+          ? createCompactServer((name) => {
+              actionDispatched.push(name);
+              return { payload: {} };
+            })
+          : (() => {
+              const s = new McpServer({ name: "direct-action-allowlist", version: "1.0.0" });
+              for (const t of ["start_job", "warp_to", "give_money", "start_mining"]) {
+                s.registerTool(t, { description: t, inputSchema: {} }, async () => {
+                  actionDispatched.push(t);
+                  return { content: [{ type: "text", text: "{}" }] };
+                });
+              }
+              return s;
+            })();
+      const [ac, as] = InMemoryTransport.createLinkedPair();
+      await actionServer.connect(as);
+      const actionClient = new ActionDownstreamClient({ transport: ac });
+      try {
+        await actionClient.connect();
+        assert.equal(actionClient.getDispatchMode(), mode);
+        for (const blocked of ["warp_to", "give_money", "start_mining", "call_command"]) {
+          await assert.rejects(
+            () => actionClient.callActionTool(blocked, {}),
+            (err: unknown) =>
+              err instanceof BridgeError &&
+              err.code === "permission_denied" &&
+              err.retryable === false,
+          );
+        }
+        assert.equal(
+          actionDispatched.length,
+          0,
+          `actionClient(${mode}) must not dispatch blocked tools`,
+        );
+      } finally {
+        await actionClient.close();
+        await actionServer.close();
+      }
+    }
+  });
+
+  it("doctor exposes detected dispatch mode for both read-only and v2 action pairings", async () => {
+    const readServer = createCompactServer((name) => {
+      if (name === "available_commands") {
+        return { payload: { situation: { not_in_game: false, ship: true } } };
+      }
+      if (name === "list_objectives") {
+        return { payload: { objectives: [] } };
+      }
+      if (name === "get_vitals") {
+        return { payload: { hull_hp: 1000, hull_damage: 0 } };
+      }
+      return { payload: {} };
+    });
+    const actionServer = createCompactServer((name) => {
+      if (name === "available_commands") {
+        return { payload: { commands: [] } };
+      }
+      return { payload: {} };
+    });
+
+    const [rc, rs] = InMemoryTransport.createLinkedPair();
+    const [ac, as] = InMemoryTransport.createLinkedPair();
+    await readServer.connect(rs);
+    await actionServer.connect(as);
+
+    try {
+      const report = await runDoctor({
+        binaryPath: "E:\\Mock\\ghostprotocol.exe",
+        fileExists: () => true,
+        createDownstream: () => new DownstreamClient({ transport: rc }),
+        actions: {
+          enabled: true,
+          createActionClient: () => new ActionDownstreamClient({ transport: ac }),
+        },
+      });
+      assert.equal(report.ok, true);
+      assert.equal(report.dispatch_mode, "compact");
+      assert.equal(report.actions.paired, true);
+      assert.equal(report.actions.dispatch_mode, "compact");
+
+      const text = formatDoctorReport(report);
+      assert.match(text, /\[INFO\] Downstream dispatch mode: compact/);
+      assert.match(text, /\[PASS\] Action pairing \(v2, program "muaddib-actions"\):.*\[dispatch: compact\]/);
+    } finally {
+      await readServer.close();
+      await actionServer.close();
     }
   });
 });

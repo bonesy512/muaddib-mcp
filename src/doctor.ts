@@ -10,6 +10,7 @@ import {
   BridgeError,
   DownstreamClient,
   type DownstreamCaller,
+  type DownstreamDispatchMode,
   LEGACY_PROGRAM_NAME,
   MUADDIB_PROGRAM_ENV,
   assertAllowedDownstreamTool,
@@ -48,6 +49,7 @@ export interface ActionPairingStatus {
   program: string;
   checked: boolean;
   paired: boolean | null;
+  dispatch_mode: DownstreamDispatchMode | null;
   detail: string;
   fix?: string;
 }
@@ -62,6 +64,7 @@ export interface DoctorActionOptions {
 export interface DoctorReport {
   ok: boolean;
   binary_path: string;
+  dispatch_mode: DownstreamDispatchMode | null;
   checks: DoctorCheck[];
   journal: JournalStatus;
   plugins: PluginStatusSummary;
@@ -172,6 +175,7 @@ async function inspectActionPairing(
       program,
       checked: false,
       paired: null,
+      dispatch_mode: null,
       detail: interpolate(info.actionDisabled, { envVar: ACTIONS_ENABLED_ENV }),
     };
   }
@@ -182,6 +186,7 @@ async function inspectActionPairing(
       program,
       checked: false,
       paired: false,
+      dispatch_mode: null,
       detail: interpolate(info.actionSkippedBinary, { envVar: ACTIONS_ENABLED_ENV }),
       fix: info.actionSkippedBinaryFix,
     };
@@ -193,8 +198,10 @@ async function inspectActionPairing(
       new ActionDownstreamClient({ command: p, program: prog }));
   const actionClient = createActionClient(binaryPath, program);
 
+  let actionDispatchMode: DownstreamDispatchMode | null = null;
   try {
     await actionClient.connect();
+    actionDispatchMode = actionClient.getDispatchMode?.() ?? null;
     if (typeof actionClient.probeActionPairing === "function") {
       await actionClient.probeActionPairing("available_commands", {
         only_available: true,
@@ -205,6 +212,7 @@ async function inspectActionPairing(
       program,
       checked: true,
       paired: true,
+      dispatch_mode: actionDispatchMode,
       detail: interpolate(info.actionProbePassed, {
         envVar: ACTIONS_ENABLED_ENV,
         program,
@@ -218,6 +226,7 @@ async function inspectActionPairing(
       program,
       checked: true,
       paired: false,
+      dispatch_mode: actionDispatchMode ?? actionClient.getDispatchMode?.() ?? null,
       detail: interpolate(info.actionProbeFailed, {
         envVar: ACTIONS_ENABLED_ENV,
         program,
@@ -264,7 +273,15 @@ export async function runDoctor(
       detail: interpolate(dChecks.binaryMissingDetail, { binaryPath }),
       fix: dChecks.binaryMissingFix,
     });
-    return { ok: false, binary_path: binaryPath, checks, journal, plugins, actions };
+    return {
+      ok: false,
+      binary_path: binaryPath,
+      dispatch_mode: null,
+      checks,
+      journal,
+      plugins,
+      actions,
+    };
   }
 
   checks.push({
@@ -275,6 +292,7 @@ export async function runDoctor(
   });
 
   const downstream = createDownstream(binaryPath);
+  let dispatchMode: DownstreamDispatchMode | null = null;
 
   try {
     // Check 2: game client running and character registered
@@ -283,12 +301,14 @@ export async function runDoctor(
 
     try {
       await downstream.connect();
+      dispatchMode = downstream.getDispatchMode?.() ?? null;
       avail = await callAllowlisted<AvailableCommandsResponse>(
         downstream,
         "available_commands",
         { only_available: true },
       );
     } catch (e) {
+      dispatchMode = dispatchMode ?? downstream.getDispatchMode?.() ?? null;
       const mapped = mapDownstreamError(e);
       if (
         mapped.code === "permission_denied" ||
@@ -306,7 +326,15 @@ export async function runDoctor(
           detail: mapped.message,
           fix: fixForDownstreamError(mapped, binaryPath, programName, options.env),
         });
-        return { ok: false, binary_path: binaryPath, checks, journal, plugins, actions };
+        return {
+          ok: false,
+          binary_path: binaryPath,
+          dispatch_mode: dispatchMode,
+          checks,
+          journal,
+          plugins,
+          actions,
+        };
       }
     }
 
@@ -318,7 +346,15 @@ export async function runDoctor(
         detail: dChecks.clientNoCharacterDetail,
         fix: dChecks.clientNoCharacterFix,
       });
-      return { ok: false, binary_path: binaryPath, checks, journal, plugins, actions };
+      return {
+        ok: false,
+        binary_path: binaryPath,
+        dispatch_mode: dispatchMode,
+        checks,
+        journal,
+        plugins,
+        actions,
+      };
     }
 
     checks.push({
@@ -339,7 +375,15 @@ export async function runDoctor(
         detail: pairingOrApiFailure.message,
         fix: fixForDownstreamError(pairingOrApiFailure, binaryPath, programName, options.env),
       });
-      return { ok: false, binary_path: binaryPath, checks, journal, plugins, actions };
+      return {
+        ok: false,
+        binary_path: binaryPath,
+        dispatch_mode: dispatchMode,
+        checks,
+        journal,
+        plugins,
+        actions,
+      };
     }
 
     try {
@@ -359,7 +403,15 @@ export async function runDoctor(
         detail: mapped.message,
         fix: fixForDownstreamError(mapped, binaryPath, programName, options.env),
       });
-      return { ok: false, binary_path: binaryPath, checks, journal, plugins, actions };
+      return {
+        ok: false,
+        binary_path: binaryPath,
+        dispatch_mode: dispatchMode,
+        checks,
+        journal,
+        plugins,
+        actions,
+      };
     }
 
     // Check 4: ship boarded
@@ -373,7 +425,15 @@ export async function runDoctor(
           : dChecks.shipNoneDetail,
         fix: dChecks.shipNoneFix,
       });
-      return { ok: false, binary_path: binaryPath, checks, journal, plugins, actions };
+      return {
+        ok: false,
+        binary_path: binaryPath,
+        dispatch_mode: dispatchMode,
+        checks,
+        journal,
+        plugins,
+        actions,
+      };
     }
 
     try {
@@ -410,10 +470,26 @@ export async function runDoctor(
           ? dChecks.shipNotLoadedFix
           : fixForDownstreamError(mapped, binaryPath, programName, options.env),
       });
-      return { ok: false, binary_path: binaryPath, checks, journal, plugins, actions };
+      return {
+        ok: false,
+        binary_path: binaryPath,
+        dispatch_mode: dispatchMode,
+        checks,
+        journal,
+        plugins,
+        actions,
+      };
     }
 
-    return { ok: true, binary_path: binaryPath, checks, journal, plugins, actions };
+    return {
+      ok: true,
+      binary_path: binaryPath,
+      dispatch_mode: dispatchMode,
+      checks,
+      journal,
+      plugins,
+      actions,
+    };
   } finally {
     await downstream.close?.();
   }
@@ -428,6 +504,11 @@ export function formatDoctorReport(report: DoctorReport): string {
     if (!check.passed && check.fix) {
       lines.push(interpolate(s.fixIndent, { fix: check.fix }));
     }
+  }
+  if (report.dispatch_mode !== null) {
+    lines.push(
+      interpolate(s.info.dispatchModeLine, { mode: report.dispatch_mode }),
+    );
   }
   const journalState = report.journal.enabled
     ? interpolate(s.info.journalEnabled, {
@@ -459,11 +540,16 @@ export function formatDoctorReport(report: DoctorReport): string {
     : report.actions.paired === true
       ? s.tagPass
       : s.tagWarn;
+  const actionModeSuffix = report.actions.dispatch_mode
+    ? interpolate(s.info.actionModeSuffix, {
+        mode: report.actions.dispatch_mode,
+      })
+    : "";
   lines.push(
     interpolate(s.info.actionLine, {
       tag: actionTag,
       program: report.actions.program,
-      detail: report.actions.detail,
+      detail: `${report.actions.detail}${actionModeSuffix}`,
     }),
   );
   if (report.actions.enabled && report.actions.paired === false && report.actions.fix) {

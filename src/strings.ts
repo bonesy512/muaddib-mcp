@@ -55,6 +55,7 @@ export interface DoctorStrings {
     fallback: string;
   };
   info: {
+    dispatchModeLine: string;
     journalLine: string;
     journalEnabled: string;
     journalFileExists: string;
@@ -65,6 +66,7 @@ export interface DoctorStrings {
     pluginsFailedSuffix: string;
     pluginsDisabled: string;
     actionLine: string;
+    actionModeSuffix: string;
     actionDisabled: string;
     actionSkippedBinary: string;
     actionSkippedBinaryFix: string;
@@ -213,6 +215,7 @@ const EN_STRINGS: CliStrings = Object.freeze({
         "Verify EVE Frontier is running, paired with --scopes observe, and your character is boarded in a ship.",
     }),
     info: Object.freeze({
+      dispatchModeLine: "[INFO] Downstream dispatch mode: {mode}",
       journalLine: "[INFO] Local journal: {state}",
       journalEnabled:
         "enabled (MUADDIB_JOURNAL=1) — {path} ({fileStatus})",
@@ -228,6 +231,7 @@ const EN_STRINGS: CliStrings = Object.freeze({
         "disabled (default; set MUADDIB_PLUGINS=1 to opt in) — {dir}",
       actionLine:
         "{tag} Action pairing (v2, program \"{program}\"): {detail}",
+      actionModeSuffix: " [dispatch: {mode}]",
       actionDisabled: "Disabled (default; set {envVar}=1 to opt in).",
       actionSkippedBinary:
         "Enabled ({envVar}=1), skipped probe because ghostprotocol.exe was not found.",

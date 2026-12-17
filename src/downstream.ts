@@ -114,6 +114,43 @@ export function assertAllowedDownstreamTool(
   }
 }
 
+export type DownstreamDispatchMode = "direct" | "compact";
+
+/**
+ * Ghost Protocol MCP server meta tools exposed in compact 8-tool mode
+ * (where game commands are routed through `call_command({ name, params })`).
+ */
+const COMPACT_MCP_META_TOOLS: ReadonlySet<string> = new Set([
+  "find_commands",
+  "describe_command",
+  "call_command",
+  "wait_for_event",
+  "use_character",
+  "pilot_task",
+  "pilot_task_status",
+  "pilot_task_stop",
+]);
+
+/**
+ * Determines dispatch mode from MCP `tools/list` names:
+ * - `"compact"` when `call_command` is present and direct game tools are absent.
+ * - `"direct"` otherwise.
+ */
+export function detectDispatchModeFromToolNames(
+  names: Iterable<string>,
+): DownstreamDispatchMode {
+  let hasCallCommand = false;
+  let hasDirectGameTool = false;
+  for (const name of names) {
+    if (name === "call_command") {
+      hasCallCommand = true;
+    } else if (!COMPACT_MCP_META_TOOLS.has(name)) {
+      hasDirectGameTool = true;
+    }
+  }
+  return hasCallCommand && !hasDirectGameTool ? "compact" : "direct";
+}
+
 export interface DownstreamMcpTool {
   name: string;
   description?: string;
@@ -128,6 +165,8 @@ export interface DownstreamCaller {
   ): Promise<T>;
   /** Strictly read-only MCP `tools/list` discovery (never invokes a tool). */
   listTools?(): Promise<DownstreamMcpTool[]>;
+  /** Cached dispatch mode detected on connect ("direct" | "compact" | null). */
+  getDispatchMode?(): DownstreamDispatchMode | null;
   close?(): Promise<void>;
 }
 
@@ -328,6 +367,7 @@ export class DownstreamClient implements DownstreamCaller {
   private client: Client | null = null;
   private transport: Transport | null = null;
   private connected = false;
+  private dispatchMode: DownstreamDispatchMode | null = null;
   private sessionDeniedMessage: string | null = null;
   private apiDisabledMessage: string | null = null;
 
@@ -342,6 +382,10 @@ export class DownstreamClient implements DownstreamCaller {
 
   getSpawnArgs(): readonly string[] {
     return [...this.args];
+  }
+
+  getDispatchMode(): DownstreamDispatchMode | null {
+    return this.dispatchMode;
   }
 
   private assertSessionOpen(): void {
@@ -397,6 +441,7 @@ export class DownstreamClient implements DownstreamCaller {
 
     transport.onclose = () => {
       this.connected = false;
+      this.dispatchMode = null;
     };
 
     try {
@@ -404,10 +449,20 @@ export class DownstreamClient implements DownstreamCaller {
       this.client = client;
       this.transport = transport;
       this.connected = true;
+      try {
+        const listed = await this.listTools();
+        this.dispatchMode = detectDispatchModeFromToolNames(
+          listed.map((t) => t.name),
+        );
+      } catch {
+        // Fallback to direct mode if server does not expose tools/list.
+        this.dispatchMode = "direct";
+      }
     } catch (e) {
       const mapped = mapDownstreamError(e, "Failed to connect to Ghost Protocol");
       this.recordTerminalError(mapped, extractErrorDetails(e));
       this.connected = false;
+      this.dispatchMode = null;
       this.client = null;
       this.transport = null;
       try {
@@ -423,7 +478,7 @@ export class DownstreamClient implements DownstreamCaller {
     name: string,
     args: Record<string, unknown> = {},
   ): Promise<T> {
-    // Enforce the read-only trust boundary before touching any transport.
+    // Enforce the read-only trust boundary BEFORE touching any transport or dispatch mode.
     assertAllowedDownstreamTool(name);
     this.assertSessionOpen();
 
@@ -436,7 +491,11 @@ export class DownstreamClient implements DownstreamCaller {
 
     let result: Awaited<ReturnType<Client["callTool"]>>;
     try {
-      result = await this.client.callTool({ name, arguments: args });
+      const callPayload =
+        this.dispatchMode === "compact"
+          ? { name: "call_command", arguments: { name, params: args } }
+          : { name, arguments: args };
+      result = await this.client.callTool(callPayload);
     } catch (e) {
       const mapped = mapDownstreamError(e, `Downstream call "${name}" failed`);
       this.recordTerminalError(mapped, extractErrorDetails(e));
@@ -530,6 +589,7 @@ export class DownstreamClient implements DownstreamCaller {
 
   async close(): Promise<void> {
     this.connected = false;
+    this.dispatchMode = null;
     const client = this.client;
     const transport = this.transport;
     this.client = null;

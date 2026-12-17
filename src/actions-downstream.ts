@@ -4,6 +4,8 @@ import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import {
   BridgeError,
   type DownstreamCaller,
+  type DownstreamDispatchMode,
+  detectDispatchModeFromToolNames,
   mapDownstreamError,
   resolveGhostProtocolPath,
 } from "./downstream.js";
@@ -165,6 +167,8 @@ export interface ActionCaller {
     readTool: "available_commands" | "list_objectives",
     args?: Record<string, unknown>,
   ): Promise<T>;
+  /** Cached dispatch mode detected on connect ("direct" | "compact" | null). */
+  getDispatchMode?(): DownstreamDispatchMode | null;
   close?(): Promise<void>;
 }
 
@@ -211,6 +215,7 @@ export class ActionDownstreamClient implements ActionCaller {
   private client: Client | null = null;
   private transport: Transport | null = null;
   private connected = false;
+  private dispatchMode: DownstreamDispatchMode | null = null;
   private terminalError: BridgeError | null = null;
 
   constructor(options: ActionDownstreamClientOptions = {}) {
@@ -224,6 +229,10 @@ export class ActionDownstreamClient implements ActionCaller {
 
   getSpawnArgs(): readonly string[] {
     return [...this.args];
+  }
+
+  getDispatchMode(): DownstreamDispatchMode | null {
+    return this.dispatchMode;
   }
 
   private assertOpen(): void {
@@ -262,6 +271,7 @@ export class ActionDownstreamClient implements ActionCaller {
 
     transport.onclose = () => {
       this.connected = false;
+      this.dispatchMode = null;
     };
 
     try {
@@ -269,6 +279,25 @@ export class ActionDownstreamClient implements ActionCaller {
       this.client = client;
       this.transport = transport;
       this.connected = true;
+      try {
+        const toolNames: string[] = [];
+        let cursor: string | undefined;
+        for (let page = 0; page < 50; page++) {
+          const res = await client.listTools(cursor ? { cursor } : undefined);
+          const tools = Array.isArray(res.tools) ? res.tools : [];
+          for (const t of tools) {
+            if (typeof t?.name === "string" && t.name.length > 0) {
+              toolNames.push(t.name);
+            }
+          }
+          if (!res.nextCursor) break;
+          cursor = res.nextCursor;
+        }
+        this.dispatchMode = detectDispatchModeFromToolNames(toolNames);
+      } catch {
+        // Fallback to direct mode if server does not expose tools/list.
+        this.dispatchMode = "direct";
+      }
     } catch (e) {
       const mapped = mapDownstreamError(
         e,
@@ -276,6 +305,7 @@ export class ActionDownstreamClient implements ActionCaller {
       );
       this.maybeLatch(mapped);
       this.connected = false;
+      this.dispatchMode = null;
       this.client = null;
       this.transport = null;
       try {
@@ -304,7 +334,11 @@ export class ActionDownstreamClient implements ActionCaller {
 
     let result: Awaited<ReturnType<Client["callTool"]>>;
     try {
-      result = await this.client.callTool({ name, arguments: args });
+      const callPayload =
+        this.dispatchMode === "compact"
+          ? { name: "call_command", arguments: { name, params: args } }
+          : { name, arguments: args };
+      result = await this.client.callTool(callPayload);
     } catch (e) {
       const mapped = mapDownstreamError(e, `Action call "${name}" failed`);
       this.maybeLatch(mapped);
@@ -363,6 +397,7 @@ export class ActionDownstreamClient implements ActionCaller {
 
   async close(): Promise<void> {
     this.connected = false;
+    this.dispatchMode = null;
     const client = this.client;
     const transport = this.transport;
     this.client = null;
@@ -391,6 +426,9 @@ export class ActionDownstreamClient implements ActionCaller {
 export class MockActionCaller implements ActionCaller {
   async connect(): Promise<void> {}
   async close(): Promise<void> {}
+  getDispatchMode(): DownstreamDispatchMode {
+    return "direct";
+  }
 
   async callActionTool<T = unknown>(
     name: string,
