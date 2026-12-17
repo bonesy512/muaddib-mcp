@@ -67,30 +67,63 @@ export function registerActionTools(
     {
       title: "Craft item (confirmation gated)",
       description:
-        "V2 opt-in crafting tool (requires MUADDIB_ACTIONS=1 and separate muaddib-actions industry pairing). Defaults to dry-run preview (confirm: false) showing plan, non-fuel inputs consumed, fuel impact, and safety stops. Pass confirm: true to execute one job at a time with continuous safety stops. Fuel stacks are never consumed.",
+        "V2 opt-in crafting tool (requires MUADDIB_ACTIONS=1 and separate muaddib-actions industry pairing). Accepts quantity or explicit runs (e.g. quantity: 23 / runs: 23). Defaults to dry-run preview (confirm: false) showing scaled runs, inputs, expected outputs, total time, fuel impact, and safety stops. Pass confirm: true to execute in one multi-run start_job when supported or fall back to sequential jobs with progress reports and safety polling between runs. Fuel stacks are never consumed.",
       inputSchema: {
         target: z.string().min(1),
-        quantity: z.number().int().min(1).default(1),
+        quantity: z.number().int().min(1).optional(),
+        runs: z.number().int().min(1).optional(),
         confirm: z.boolean().default(false),
       },
       annotations: actionAnnotations,
     },
-    async ({
-      target,
-      quantity,
-      confirm,
-    }: {
-      target: string;
-      quantity: number;
-      confirm: boolean;
-    }) => {
+    async (
+      {
+        target,
+        quantity,
+        runs,
+        confirm,
+      }: {
+        target: string;
+        quantity?: number;
+        runs?: number;
+        confirm: boolean;
+      },
+      extra?: {
+        _meta?: { progressToken?: string | number };
+        sendNotification?: (notification: Record<string, unknown>) => Promise<void>;
+      },
+    ) => {
       try {
+        const progressToken = extra?._meta?.progressToken;
+        const sendNotification = extra?.sendNotification;
+        const execOptions: ActionExecutionOptions = {
+          ...options,
+          onProgress: (report) => {
+            options.onProgress?.(report);
+            if (progressToken !== undefined && typeof sendNotification === "function") {
+              void sendNotification({
+                method: "notifications/progress",
+                params: {
+                  progressToken,
+                  progress: report.runs_completed,
+                  total: report.runs_total,
+                  message: report.message,
+                },
+              }).catch(() => {});
+            }
+          },
+        };
         return ok(
           await runCraftAction(
             readBridge,
             actionCaller,
-            { target, quantity, confirm },
-            options,
+            {
+              target,
+              quantity: quantity ?? runs ?? 1,
+              ...(runs !== undefined ? { runs } : {}),
+              confirm,
+            },
+            execOptions,
           ),
         );
       } catch (e) {
@@ -329,18 +362,28 @@ export function registerTools(
     {
       title: "Plan multi-step craft",
       description:
-        "Build a cycle-safe, multi-step crafting plan (up to depth 4) for a target item and quantity across ship facilities, subtracting non-fuel cargo (fuel never counted), reporting ordered steps, raw shopping list, total time, alternatives, and blockers.",
+        "Build a cycle-safe, multi-step crafting plan (up to depth 4) for a target item and quantity or explicit runs across ship facilities, scaling inputs, outputs, and total time, subtracting non-fuel cargo (fuel never counted), and reporting ordered steps, raw shopping list, alternatives, and blockers.",
       inputSchema: {
         target: z.string(),
-        quantity: z.number().int().min(1).default(1),
+        quantity: z.number().int().min(1).optional(),
+        runs: z.number().int().min(1).optional(),
       },
       annotations: readOnly,
     },
-    async ({ target, quantity }: { target: string; quantity: number }) => {
+    async ({
+      target,
+      quantity,
+      runs,
+    }: {
+      target: string;
+      quantity?: number;
+      runs?: number;
+    }) => {
       try {
         const plan = await bridge.request<CraftPlan>("plan_craft", {
           target,
-          quantity,
+          quantity: quantity ?? runs ?? 1,
+          ...(runs !== undefined ? { runs } : {}),
         });
         recordPlanCraft(plan, options.journal);
         return ok(plan);

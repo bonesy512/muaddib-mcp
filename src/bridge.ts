@@ -1754,8 +1754,16 @@ export class GhostProtocolBridge implements Bridge {
 
   private async planCraft(params?: Record<string, unknown>) {
     const target = typeof params?.target === "string" ? params.target : "";
+    const runs =
+      typeof params?.runs === "number" && Number.isFinite(params.runs) && params.runs >= 1
+        ? Math.floor(params.runs)
+        : undefined;
     const quantity =
-      typeof params?.quantity === "number" ? params.quantity : 1;
+      typeof params?.quantity === "number" &&
+      Number.isFinite(params.quantity) &&
+      params.quantity >= 1
+        ? Math.floor(params.quantity)
+        : runs ?? 1;
 
     const [industryRes, cargoRes] = await Promise.all([
       this.callDownstream<DownstreamIndustryResponse>("list_industry"),
@@ -1790,13 +1798,18 @@ export class GhostProtocolBridge implements Bridge {
       cargo: cargoRes.items ?? [],
     };
 
-    return buildCraftPlan(catalog, target, quantity, async (args) =>
-      this.callDownstream<DownstreamPreviewRecipeResponse>("preview_recipe", {
-        module_id: args.module_id,
-        recipe_id: args.recipe_id,
-        item_ids: args.item_ids,
-        runs: args.runs,
-      }),
+    return buildCraftPlan(
+      catalog,
+      target,
+      quantity,
+      async (args) =>
+        this.callDownstream<DownstreamPreviewRecipeResponse>("preview_recipe", {
+          module_id: args.module_id,
+          recipe_id: args.recipe_id,
+          item_ids: args.item_ids,
+          runs: args.runs,
+        }),
+      runs !== undefined ? { runs } : undefined,
     );
   }
 
@@ -2132,8 +2145,16 @@ export class MockBridge implements Bridge {
   ): Promise<T> {
     if (method === "plan_craft") {
       const target = typeof params?.target === "string" ? params.target : "";
+      const runs =
+        typeof params?.runs === "number" && Number.isFinite(params.runs) && params.runs >= 1
+          ? Math.floor(params.runs)
+          : undefined;
       const quantity =
-        typeof params?.quantity === "number" ? params.quantity : 1;
+        typeof params?.quantity === "number" &&
+        Number.isFinite(params.quantity) &&
+        params.quantity >= 1
+          ? Math.floor(params.quantity)
+          : runs ?? 1;
       const mockCatalog: PlannerCatalog = {
         facilities: [
           {
@@ -2236,7 +2257,13 @@ export class MockBridge implements Bridge {
           },
         ],
       };
-      return (await buildCraftPlan(mockCatalog, target, quantity)) as T;
+      return (await buildCraftPlan(
+        mockCatalog,
+        target,
+        quantity,
+        undefined,
+        runs !== undefined ? { runs } : undefined,
+      )) as T;
     }
     const fixtures: Record<string, unknown> = {
       ship_state: {

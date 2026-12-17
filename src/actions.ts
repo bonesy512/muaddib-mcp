@@ -66,6 +66,22 @@ export interface SafetyStopTelemetry {
   } | null;
 }
 
+export interface CraftProgressReport {
+  step: number;
+  total_steps: number;
+  facility: string;
+  recipe: string;
+  job_id?: number | string | null;
+  execution_mode: "multi_run" | "sequential";
+  job_index: number;
+  jobs_estimated: number;
+  runs_in_job: number;
+  runs_completed: number;
+  runs_total: number;
+  collected: boolean;
+  message: string;
+}
+
 export interface ActionExecutionOptions {
   /** Override fuel reserve stop threshold in minutes (default MUADDIB_FUEL_RESERVE_MIN or 30). */
   fuelReserveMinutes?: number;
@@ -73,10 +89,18 @@ export interface ActionExecutionOptions {
   env?: NodeJS.ProcessEnv;
   /** Poll interval while waiting for an industry job to complete (ms, default 2000). */
   pollIntervalMs?: number;
-  /** Max polls per craft step to prevent runaway wait loops (default 180). */
+  /** Max polls per craft job to prevent runaway wait loops (default 180). */
   maxPollsPerStep?: number;
+  /**
+   * Max polls to wait for an active job to appear in `list_industry` after
+   * `start_job` returns (especially when live `start_job` omits `job_id`).
+   * Default 5.
+   */
+  jobAppearMaxPolls?: number;
   /** Injectable sleep function for deterministic tests. */
   sleep?: (ms: number) => Promise<void>;
+  /** Optional progress callback fired after each completed job (multi-run or sequential). */
+  onProgress?: (report: CraftProgressReport) => void;
 }
 
 function round1(value: number): number {
@@ -353,9 +377,11 @@ function readJobState(job: Record<string, unknown>): string {
 }
 
 function isJobFinished(job: Record<string, unknown> | null | undefined): boolean {
-  if (!job) return true;
+  // Never treat a missing/null job as finished: in Ghost Protocol a completed
+  // job waiting for collect_output remains non-null with state "ready".
+  if (!job) return false;
   const state = readJobState(job);
-  if (state === "completing" || state === "discontinuing") {
+  if (["running", "completing", "discontinuing", "paused"].includes(state)) {
     return false;
   }
   if (["ready", "finished", "completed", "done", "awaiting_collection"].includes(state)) {
@@ -369,6 +395,109 @@ function isJobFinished(job: Record<string, unknown> | null | undefined): boolean
     return true;
   }
   return false;
+}
+
+export function extractJobId(payload: unknown): number | string | null {
+  if (!payload || typeof payload !== "object") return null;
+  const rec = payload as Record<string, unknown>;
+  for (const key of ["job_id", "jobId", "id"]) {
+    const val = rec[key];
+    if (
+      (typeof val === "number" && Number.isFinite(val)) ||
+      (typeof val === "string" && val.trim().length > 0)
+    ) {
+      return val;
+    }
+  }
+  if (rec.job && typeof rec.job === "object") {
+    return extractJobId(rec.job);
+  }
+  return null;
+}
+
+const START_JOB_REFUSAL_REASONS = new Set([
+  "not_started",
+  "no_run",
+  "too_many_runs",
+  "missing_input",
+  "not_an_input",
+  "busy",
+  "offline",
+  "no_ship",
+  "unknown_module",
+  "unknown_recipe",
+  "refused",
+]);
+
+/**
+ * Inspects a non-throwing `start_job` response for explicit refusal/failure
+ * indicators (e.g. `not_started`, `started: false`, `runs: 0`, `error`,
+ * `game_error`). Returns a human-readable failure reason or `null` if valid.
+ */
+export function extractStartJobFailure(payload: unknown): string | null {
+  if (payload === null || payload === undefined || typeof payload !== "object" || Array.isArray(payload)) {
+    return "start_job returned an empty or non-object response";
+  }
+  const rec = payload as Record<string, unknown>;
+  const detailParts: string[] = [];
+  const pushStr = (val: unknown) => {
+    if (typeof val === "string" && val.trim()) detailParts.push(val.trim());
+  };
+
+  if (rec.error !== undefined && rec.error !== null && rec.error !== false) {
+    if (typeof rec.error === "string") pushStr(rec.error);
+    else if (typeof rec.error === "object") {
+      const errObj = rec.error as Record<string, unknown>;
+      pushStr(errObj.code);
+      pushStr(errObj.reason);
+      pushStr(errObj.message);
+    }
+    pushStr(rec.game_reason);
+    pushStr(rec.message);
+    pushStr(rec.note);
+    return detailParts.join(": ") || "start_job returned an error response";
+  }
+
+  if (typeof rec.game_error === "string" && rec.game_error.trim()) {
+    pushStr(rec.game_error);
+    pushStr(rec.game_reason);
+    pushStr(rec.message);
+    pushStr(rec.note);
+    return detailParts.join(": ");
+  }
+
+  if (rec.started === false || rec.ok === false) {
+    pushStr(rec.reason);
+    pushStr(rec.game_reason);
+    pushStr(rec.message);
+    pushStr(rec.note);
+    return detailParts.join(": ") || "start_job reported job did not start";
+  }
+
+  if (
+    typeof rec.reason === "string" &&
+    START_JOB_REFUSAL_REASONS.has(rec.reason.trim().toLowerCase()) &&
+    rec.started !== true &&
+    !(typeof rec.runs === "number" && rec.runs > 0)
+  ) {
+    pushStr(rec.reason);
+    pushStr(rec.game_reason);
+    pushStr(rec.message);
+    pushStr(rec.note);
+    return detailParts.join(": ");
+  }
+
+  if (typeof rec.runs === "number" && Number.isFinite(rec.runs) && rec.runs <= 0) {
+    pushStr(rec.reason);
+    pushStr(rec.game_reason);
+    pushStr(rec.message);
+    pushStr(rec.note);
+    return detailParts.length > 0
+      ? `start_job started 0 runs (${detailParts.join(": ")})`
+      : "start_job started 0 runs";
+  }
+
+  return null;
 }
 
 function isJobFailed(job: Record<string, unknown> | null | undefined): string | null {
@@ -885,25 +1014,135 @@ export async function resolveAndValidateStepItemIds(
   };
 }
 
+function round3(value: number): number {
+  return Math.round(value * 1000) / 1000;
+}
+
+function scaleStepForBatch(
+  step: CraftPlan["steps"][number],
+  batchRuns: number,
+): CraftPlan["steps"][number] {
+  if (batchRuns === step.runs || step.runs <= 0) {
+    return step;
+  }
+  const ratio = batchRuns / step.runs;
+  return {
+    ...step,
+    runs: batchRuns,
+    inputs: step.inputs.map((inp) => {
+      if (typeof inp.per_run_m3 === "number" && Number.isFinite(inp.per_run_m3) && inp.per_run_m3 > 0) {
+        return {
+          ...inp,
+          required: round3(inp.per_run_m3 * batchRuns),
+        };
+      }
+      if (typeof inp.per_run === "number" && Number.isFinite(inp.per_run) && inp.per_run > 0) {
+        return {
+          ...inp,
+          required: round3(inp.per_run * batchRuns),
+        };
+      }
+      return {
+        ...inp,
+        required: inp.required !== null ? round3(inp.required * ratio) : null,
+      };
+    }),
+  };
+}
+
+function parseMultiRunRejection(
+  error: unknown,
+): { maxRuns: number } | null {
+  if (isPipeClosedError(error)) return null;
+  if (
+    error instanceof BridgeError &&
+    ["api_disabled", "permission_denied", "not_connected"].includes(error.code)
+  ) {
+    return null;
+  }
+  const msg =
+    error instanceof Error
+      ? error.message
+      : typeof error === "string"
+        ? error
+        : JSON.stringify(error ?? "");
+  const isRejection =
+    /\btoo_many_runs\b/i.test(msg) ||
+    /\bmax_runs\b/i.test(msg) ||
+    /multi[- ]?run.*not\s+supported/i.test(msg) ||
+    /single[- ]?run\s+only/i.test(msg) ||
+    /exceeds?\s+(?:max(?:imum)?\s+)?runs/i.test(msg);
+  if (!isRejection) return null;
+  const maxMatch = /\bmax_runs\s*[:=]\s*(\d+)/i.exec(msg);
+  const parsed = maxMatch ? Number(maxMatch[1]) : 1;
+  return {
+    maxRuns: Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : 1,
+  };
+}
+
+function extractStartedRuns(startRes: unknown, requestedRuns: number): number {
+  if (startRes && typeof startRes === "object") {
+    const rec = startRes as Record<string, unknown>;
+    const raw =
+      typeof rec.runs === "number"
+        ? rec.runs
+        : rec.job &&
+            typeof rec.job === "object" &&
+            typeof (rec.job as Record<string, unknown>).runs === "number"
+          ? ((rec.job as Record<string, unknown>).runs as number)
+          : null;
+    if (raw !== null && Number.isFinite(raw) && raw >= 1) {
+      return Math.min(requestedRuns, Math.floor(raw));
+    }
+  }
+  return requestedRuns;
+}
+
 /**
- * Tool 5: `craft(target, quantity = 1, confirm = false)`
- * Dry-run by default (returns full plan, non-fuel inputs consumed, fuel impact,
- * and safety check). When confirm: true, executes plan steps one job at a time
- * via `muaddib-actions` (`industry` scope: start_job, collect_output, stop_job),
- * polling safety stops continuously and never consuming fuel stacks.
+ * Tool 5: `craft(target, quantity = 1, runs?, confirm = false)`
+ * Dry-run by default (returns full scaled plan, runs count, non-fuel inputs
+ * consumed, expected outputs, total time, fuel impact, and safety check).
+ * When confirm: true, executes via `muaddib-actions` (`industry` scope):
+ * attempts one multi-run `start_job` when the facility supports it, or falls
+ * back to sequential jobs with progress reports and safety polling between runs.
+ * Fuel stacks are never consumed.
  */
 export async function runCraftAction(
   readBridge: Bridge,
   actionCaller: ActionCaller,
-  args: { target: string; quantity: number; confirm: boolean },
+  args: { target: string; quantity?: number; runs?: number; confirm: boolean },
   options: ActionExecutionOptions = {},
 ): Promise<Record<string, unknown>> {
-  const { target, quantity, confirm } = args;
+  const target = args.target;
+  const explicitRuns =
+    typeof args.runs === "number" && Number.isFinite(args.runs) && args.runs >= 1
+      ? Math.floor(args.runs)
+      : undefined;
+  const quantity =
+    typeof args.quantity === "number" &&
+    Number.isFinite(args.quantity) &&
+    args.quantity >= 1
+      ? Math.floor(args.quantity)
+      : explicitRuns ?? 1;
+  const confirm = args.confirm === true;
+
   const plan = await readBridge.request<CraftPlan>("plan_craft", {
     target,
     quantity,
+    ...(explicitRuns !== undefined ? { runs: explicitRuns } : {}),
   });
   const safety = await checkSafetyStops(readBridge, options);
+
+  const targetRuns =
+    typeof plan.runs === "number" && plan.runs >= 0
+      ? plan.runs
+      : plan.steps.length > 0
+        ? plan.steps[plan.steps.length - 1].runs
+        : 0;
+  const totalRuns =
+    typeof plan.total_runs === "number" && plan.total_runs >= 0
+      ? plan.total_runs
+      : plan.steps.reduce((acc, s) => acc + s.runs, 0);
 
   const inputsConsumed = plan.steps.flatMap((step) =>
     step.inputs.map((inp) => ({
@@ -919,10 +1158,52 @@ export async function runCraftAction(
     })),
   );
 
-  const whatWouldHappen = plan.steps.map(
-    (s, i) =>
-      `Step ${i + 1}: start_job "${s.recipe}" (${s.runs} run(s)) on ${s.facility}, wait for completion while checking safety stops, then collect_output into cargo.`,
+  const outputsExpected = plan.steps.flatMap((step) =>
+    step.outputs.map((out) => ({
+      step_recipe: step.recipe,
+      facility: step.facility,
+      name: out.name,
+      quantity: out.quantity,
+      unit: out.unit,
+      yield_source: out.yield_source,
+    })),
   );
+
+  const executionPlan = plan.steps.map((s, idx) => {
+    const cap =
+      typeof s.max_runs_per_job === "number" &&
+      Number.isFinite(s.max_runs_per_job) &&
+      s.max_runs_per_job >= 1
+        ? Math.floor(s.max_runs_per_job)
+        : null;
+    const knownSequential = cap !== null && cap < s.runs;
+    return {
+      step: idx + 1,
+      recipe: s.recipe,
+      facility: s.facility,
+      runs: s.runs,
+      max_runs_per_job: cap,
+      mode: knownSequential
+        ? ("sequential" as const)
+        : s.runs > 1
+          ? ("multi_run_if_supported" as const)
+          : ("single_run" as const),
+      estimated_jobs: knownSequential && cap ? Math.ceil(s.runs / cap) : 1,
+      time_seconds: s.time_seconds,
+    };
+  });
+
+  const whatWouldHappen = plan.steps.map((s, i) => {
+    const ep = executionPlan[i];
+    const timeLabel = s.time_seconds !== null ? `, ~${s.time_seconds}s` : "";
+    const modeLabel =
+      ep.mode === "sequential"
+        ? ` across ${ep.estimated_jobs} sequential job(s) (facility max_runs: ${ep.max_runs_per_job}) with safety polling between`
+        : s.runs > 1
+          ? " in 1 multi-run start_job if supported, else sequential jobs with safety polling between"
+          : "";
+    return `Step ${i + 1}: start_job "${s.recipe}" (${s.runs} run(s)${timeLabel}) on ${s.facility}${modeLabel}, wait for completion while checking safety stops, then collect_output into cargo.`;
+  });
 
   const fuelImpact = {
     fuel_stacks_consumed: 0,
@@ -959,14 +1240,21 @@ export async function runCraftAction(
       executed: false,
       confirm_required: true,
       can_execute_now: blockingReasons.length === 0 && plan.steps.length > 0,
+      target,
+      quantity,
+      runs: targetRuns,
+      total_runs: totalRuns,
+      total_time_seconds: plan.total_time_seconds,
       blocking_reasons: blockingReasons,
       what_would_happen: whatWouldHappen,
       inputs_consumed: inputsConsumed,
+      outputs_expected: outputsExpected,
+      execution_plan: executionPlan,
       fuel_impact: fuelImpact,
       safety_check: safety,
       plan,
       message:
-        "Dry-run preview only (confirm was not true). Re-run with confirm: true to execute one job at a time via muaddib-actions (industry scope).",
+        "Dry-run preview only (confirm was not true). Re-run with confirm: true to execute via muaddib-actions (industry scope).",
     });
   }
 
@@ -979,7 +1267,10 @@ export async function runCraftAction(
       aborted: true,
       abort_reason: `Safety stop triggered before starting craft: ${safety.stops.map((s) => s.reason).join(" ")}`,
       safety_stops: safety.stops,
+      runs: targetRuns,
+      runs_completed: 0,
       completed_steps: [],
+      progress: [],
       fuel_stacks_consumed: 0,
       retryable: false,
     });
@@ -992,15 +1283,22 @@ export async function runCraftAction(
       executed: false,
       aborted: true,
       abort_reason: blockingReasons.join(" ") || "Craft plan has no executable steps.",
+      runs: targetRuns,
+      runs_completed: 0,
       completed_steps: [],
-      fuel_stacks_consumed: 0,
+      progress: [],
       plan,
+      fuel_stacks_consumed: 0,
       retryable: false,
     });
   }
 
   const pollIntervalMs = options.pollIntervalMs ?? 2000;
   const maxPollsPerStep = options.maxPollsPerStep ?? 180;
+  const jobAppearMaxPolls = Math.max(
+    1,
+    Math.min(maxPollsPerStep, options.jobAppearMaxPolls ?? 5),
+  );
   const sleep = options.sleep ?? defaultSleep;
 
   const completedSteps: Array<{
@@ -1008,313 +1306,475 @@ export async function runCraftAction(
     facility: string;
     recipe: string;
     runs: number;
+    jobs_executed: number;
+    execution_mode: "multi_run" | "sequential";
+    job_ids?: Array<number | string>;
     item_ids_used: Array<number | string>;
     collected: boolean;
   }> = [];
+  const progressReports: CraftProgressReport[] = [];
+  let totalJobsDispatched = 0;
 
   for (let i = 0; i < plan.steps.length; i++) {
     const step = plan.steps[i];
+    const knownCap =
+      typeof step.max_runs_per_job === "number" &&
+      Number.isFinite(step.max_runs_per_job) &&
+      step.max_runs_per_job >= 1 &&
+      step.max_runs_per_job < step.runs
+        ? Math.floor(step.max_runs_per_job)
+        : null;
 
-    // Safety stop re-check before EVERY step.
-    const preStepSafety = await checkSafetyStops(readBridge, options);
-    if (!preStepSafety.safe) {
-      return stripForbiddenFields({
-        tool: "craft",
-        mode: "aborted",
-        executed: completedSteps.length > 0,
-        aborted: true,
-        aborted_at_step: i + 1,
-        abort_reason: `Safety stop triggered before step ${i + 1} ("${step.recipe}"): ${preStepSafety.stops.map((s) => s.reason).join(" ")}`,
-        safety_stops: preStepSafety.stops,
-        completed_steps: completedSteps,
-        fuel_stacks_consumed: 0,
-        retryable: false,
-      });
-    }
+    let batchLimit: number | null = knownCap;
+    let stepMode: "multi_run" | "sequential" =
+      knownCap !== null && knownCap < step.runs ? "sequential" : "multi_run";
+    let runsCompletedInStep = 0;
+    let stepJobsExecuted = 0;
+    const stepItemIdsUsed: Array<number | string> = [];
+    const seenStepItemIds = new Set<string>();
+    const stepJobIds: Array<number | string> = [];
 
-    // Resolve live facility module_id and verify facility is online & idle.
-    const industry =
-      await readBridge.callAllowlistedDownstream!<RawIndustryResponse>(
-        "list_industry",
-      );
-    const facility = (industry.modules ?? []).find(
-      (m) => m.name.toLowerCase() === step.facility.toLowerCase(),
-    );
-    if (!facility) {
-      return stripForbiddenFields({
+    const abortPayload = (
+      extra: Record<string, unknown>,
+    ): Record<string, unknown> =>
+      stripForbiddenFields({
         tool: "craft",
         mode: "aborted",
-        executed: completedSteps.length > 0,
+        executed: totalJobsDispatched > 0 || completedSteps.length > 0,
         aborted: true,
         aborted_at_step: i + 1,
-        abort_reason: `Facility "${step.facility}" not found in list_industry.`,
+        target,
+        quantity,
+        runs: targetRuns,
+        runs_completed:
+          i === plan.steps.length - 1 ? runsCompletedInStep : 0,
+        step_runs_completed: runsCompletedInStep,
+        step_runs_total: step.runs,
         completed_steps: completedSteps,
+        progress: progressReports,
         fuel_stacks_consumed: 0,
         retryable: false,
+        ...extra,
       });
-    }
-    if (!facility.online) {
-      return stripForbiddenFields({
-        tool: "craft",
-        mode: "aborted",
-        executed: completedSteps.length > 0,
-        aborted: true,
-        aborted_at_step: i + 1,
-        abort_reason: `Facility "${step.facility}" went offline before step ${i + 1}.`,
-        completed_steps: completedSteps,
-        fuel_stacks_consumed: 0,
-        retryable: false,
-      });
-    }
-    if (facility.job) {
-      return stripForbiddenFields({
-        tool: "craft",
-        mode: "aborted",
-        executed: completedSteps.length > 0,
-        aborted: true,
-        aborted_at_step: i + 1,
-        abort_reason: `Facility "${step.facility}" is busy with an existing job; Muad'Dib runs one job at a time and will not overwrite active jobs.`,
-        completed_steps: completedSteps,
-        fuel_stacks_consumed: 0,
-        retryable: false,
-      });
-    }
 
-    // Re-read cargo and pick ONLY non-fuel item_ids (hard fuel protection +
-    // preview_recipe validation whenever a volume-based trait input lacks density data).
-    const cargo =
-      await readBridge.callAllowlistedDownstream!<RawCargoResponse>("list_cargo");
-    const selection = await resolveAndValidateStepItemIds(
-      readBridge,
-      cargo.items ?? [],
-      step,
-      facility.module_id,
-    );
-    if (!selection.ok) {
-      return stripForbiddenFields({
-        tool: "craft",
-        mode: "aborted",
-        executed: completedSteps.length > 0,
-        aborted: true,
-        aborted_at_step: i + 1,
-        abort_reason: selection.reason,
-        completed_steps: completedSteps,
-        fuel_stacks_consumed: 0,
-        retryable: false,
-      });
-    }
+    while (runsCompletedInStep < step.runs) {
+      const runsRemaining = step.runs - runsCompletedInStep;
+      const batchRuns =
+        batchLimit !== null ? Math.min(runsRemaining, batchLimit) : runsRemaining;
 
-    // Ensure action client is connected BEFORE dispatching start_job.
-    // If pipe drops BEFORE start_job is dispatched, reconnect once safely.
-    try {
-      await actionCaller.connect();
-    } catch (e) {
-      if (isPipeClosedError(e)) {
-        await actionCaller.close?.();
-        await actionCaller.connect();
-      } else {
-        throw e;
+      // Safety stop check before EVERY job (and between sequential jobs).
+      const preJobSafety = await checkSafetyStops(readBridge, options);
+      if (!preJobSafety.safe) {
+        return abortPayload({
+          abort_reason: `Safety stop triggered before step ${i + 1} job ${stepJobsExecuted + 1} ("${step.recipe}", ${runsCompletedInStep}/${step.runs} run(s) done): ${preJobSafety.stops.map((s) => s.reason).join(" ")}`,
+          safety_stops: preJobSafety.stops,
+        });
       }
-    }
 
-    // Start the single job via separate `muaddib-actions` client (`industry` scope).
-    // If pipe drops BEFORE dispatch (explicit dispatched === false), reconnect & retry once.
-    // If pipe drops AFTER dispatch (in-flight), NEVER double-execute — report unknown outcome!
-    const startJobArgs = {
-      module_id: facility.module_id,
-      recipe_id: step.recipe_id,
-      runs: step.runs,
-      item_ids: selection.itemIds,
-    };
-    try {
-      await actionCaller.callActionTool("start_job", startJobArgs);
-    } catch (e) {
-      if (isPipeClosedError(e)) {
-        const failedBeforeDispatch =
-          e instanceof BridgeError && e.dispatched === false;
-        if (failedBeforeDispatch) {
+      // Resolve live facility module_id and verify facility is online & idle.
+      const industry =
+        await readBridge.callAllowlistedDownstream!<RawIndustryResponse>(
+          "list_industry",
+        );
+      const facility = (industry.modules ?? []).find(
+        (m) => m.name.toLowerCase() === step.facility.toLowerCase(),
+      );
+      if (!facility) {
+        return abortPayload({
+          abort_reason: `Facility "${step.facility}" not found in list_industry.`,
+        });
+      }
+      if (!facility.online) {
+        return abortPayload({
+          abort_reason: `Facility "${step.facility}" went offline before step ${i + 1} job ${stepJobsExecuted + 1}.`,
+        });
+      }
+      if (facility.job) {
+        return abortPayload({
+          abort_reason: `Facility "${step.facility}" is busy with an existing job; Muad'Dib runs one job at a time and will not overwrite active jobs.`,
+        });
+      }
+
+      // Re-read cargo and pick ONLY non-fuel item_ids scaled to this batch's runs
+      // (hard fuel protection + preview_recipe validation when density omitted).
+      const cargo =
+        await readBridge.callAllowlistedDownstream!<RawCargoResponse>("list_cargo");
+      const batchStep = scaleStepForBatch(step, batchRuns);
+      const selection = await resolveAndValidateStepItemIds(
+        readBridge,
+        cargo.items ?? [],
+        batchStep,
+        facility.module_id,
+      );
+      if (!selection.ok) {
+        return abortPayload({
+          abort_reason: selection.reason,
+        });
+      }
+
+      // Ensure action client is connected BEFORE dispatching start_job.
+      try {
+        await actionCaller.connect();
+      } catch (e) {
+        if (isPipeClosedError(e)) {
           await actionCaller.close?.();
           await actionCaller.connect();
-          try {
-            await actionCaller.callActionTool("start_job", startJobArgs);
-          } catch (retryErr) {
-            if (isPipeClosedError(retryErr)) {
-              const postDispatch =
-                !(retryErr instanceof BridgeError && retryErr.dispatched === false);
-              return stripForbiddenFields({
-                tool: "craft",
-                mode: "aborted",
-                executed: postDispatch || completedSteps.length > 0,
-                outcome_unknown: postDispatch,
-                aborted: true,
-                aborted_at_step: i + 1,
-                abort_reason: postDispatch
-                  ? `Downstream pipe closed after start_job was dispatched for step ${i + 1} ("${step.recipe}") — outcome is unknown; refusing to retry to prevent double-execution. Check ${step.facility} in-game.`
-                  : `Downstream pipe closed before start_job could be dispatched for step ${i + 1} ("${step.recipe}") even after reconnecting once.`,
-                completed_steps: completedSteps,
-                fuel_stacks_consumed: 0,
-                retryable: false,
-              });
+        } else {
+          throw e;
+        }
+      }
+
+      // Start the job via separate `muaddib-actions` client (`industry` scope).
+      // - If pipe drops BEFORE dispatch (`dispatched === false`), reconnect & retry once.
+      // - If pipe drops AFTER dispatch, NEVER double-execute — report unknown outcome.
+      // - If facility rejects multi-run (`too_many_runs`), fall back cleanly to sequential jobs.
+      const startJobArgs = {
+        module_id: facility.module_id,
+        recipe_id: step.recipe_id,
+        runs: batchRuns,
+        item_ids: selection.itemIds,
+      };
+      let startRes: unknown = null;
+      let fallbackToSmallerBatch = false;
+
+      try {
+        startRes = await actionCaller.callActionTool("start_job", startJobArgs);
+      } catch (e) {
+        if (isPipeClosedError(e)) {
+          const failedBeforeDispatch =
+            e instanceof BridgeError && e.dispatched === false;
+          if (failedBeforeDispatch) {
+            await actionCaller.close?.();
+            await actionCaller.connect();
+            try {
+              startRes = await actionCaller.callActionTool(
+                "start_job",
+                startJobArgs,
+              );
+            } catch (retryErr) {
+              if (isPipeClosedError(retryErr)) {
+                const postDispatch = !(
+                  retryErr instanceof BridgeError && retryErr.dispatched === false
+                );
+                return abortPayload({
+                  executed:
+                    postDispatch ||
+                    totalJobsDispatched > 0 ||
+                    completedSteps.length > 0,
+                  outcome_unknown: postDispatch,
+                  abort_reason: postDispatch
+                    ? `Downstream pipe closed after start_job was dispatched for step ${i + 1} ("${step.recipe}") — outcome is unknown; refusing to retry to prevent double-execution. Check ${step.facility} in-game.`
+                    : `Downstream pipe closed before start_job could be dispatched for step ${i + 1} ("${step.recipe}") even after reconnecting once.`,
+                });
+              }
+              const retryMultiRejection =
+                batchRuns > 1 ? parseMultiRunRejection(retryErr) : null;
+              if (retryMultiRejection) {
+                batchLimit = Math.max(
+                  1,
+                  Math.min(batchRuns - 1, retryMultiRejection.maxRuns),
+                );
+                stepMode = "sequential";
+                fallbackToSmallerBatch = true;
+              } else if (
+                retryErr instanceof BridgeError &&
+                ["api_disabled", "permission_denied", "not_connected"].includes(
+                  retryErr.code,
+                )
+              ) {
+                throw retryErr;
+              } else {
+                const reason =
+                  retryErr instanceof Error ? retryErr.message : String(retryErr);
+                return abortPayload({
+                  start_job_failed: true,
+                  start_job_reason: reason,
+                  abort_reason: `start_job failed for step ${i + 1} ("${step.recipe}") on ${step.facility}: ${reason}`,
+                });
+              }
             }
-            throw retryErr;
+          } else {
+            return abortPayload({
+              executed: true,
+              outcome_unknown: true,
+              abort_reason: `Downstream pipe closed after start_job was dispatched for step ${i + 1} ("${step.recipe}") — outcome is unknown; refusing to retry to prevent double-execution. Check ${step.facility} in-game.`,
+            });
           }
         } else {
-          // Pipe dropped during/after start_job dispatch -> NEVER retry / double-execute!
-          return stripForbiddenFields({
-            tool: "craft",
-            mode: "aborted",
-            executed: true,
-            outcome_unknown: true,
-            aborted: true,
-            aborted_at_step: i + 1,
-            abort_reason: `Downstream pipe closed after start_job was dispatched for step ${i + 1} ("${step.recipe}") — outcome is unknown; refusing to retry to prevent double-execution. Check ${step.facility} in-game.`,
-            completed_steps: completedSteps,
-            fuel_stacks_consumed: 0,
-            retryable: false,
-          });
+          const multiRejection =
+            batchRuns > 1 ? parseMultiRunRejection(e) : null;
+          if (multiRejection) {
+            batchLimit = Math.max(
+              1,
+              Math.min(batchRuns - 1, multiRejection.maxRuns),
+            );
+            stepMode = "sequential";
+            fallbackToSmallerBatch = true;
+          } else if (
+            e instanceof BridgeError &&
+            ["api_disabled", "permission_denied", "not_connected"].includes(
+              e.code,
+            )
+          ) {
+            throw e;
+          } else {
+            const reason = e instanceof Error ? e.message : String(e);
+            return abortPayload({
+              start_job_failed: true,
+              start_job_reason: reason,
+              abort_reason: `start_job failed for step ${i + 1} ("${step.recipe}") on ${step.facility}: ${reason}`,
+            });
+          }
         }
-      } else {
-        throw e;
-      }
-    }
-
-    // Wait for completion, checking safety stops on every poll.
-    let finished = false;
-    for (let poll = 0; poll < maxPollsPerStep; poll++) {
-      let loopSafety: SafetyCheckResult;
-      let indPoll: RawIndustryResponse;
-      try {
-        loopSafety = await checkSafetyStops(readBridge, options);
-      } catch (e) {
-        if (isPipeClosedError(e)) {
-          return stripForbiddenFields({
-            tool: "craft",
-            mode: "aborted",
-            executed: true,
-            outcome_unknown: true,
-            aborted: true,
-            aborted_at_step: i + 1,
-            abort_reason: `Downstream pipe closed during post-dispatch safety poll for step ${i + 1} ("${step.recipe}") — job was already dispatched; outcome is unknown (will not re-execute). Check ${step.facility} in-game.`,
-            completed_steps: completedSteps,
-            fuel_stacks_consumed: 0,
-            retryable: false,
-          });
-        }
-        throw e;
-      }
-      if (!loopSafety.safe) {
-        // Best-effort safe stop of running job before aborting.
-        let stopIssued = false;
-        try {
-          await actionCaller.callActionTool("stop_job", {
-            module_id: facility.module_id,
-            now: false,
-          });
-          stopIssued = true;
-        } catch {
-          // Do not mask the safety stop reason if stop_job fails.
-        }
-        return stripForbiddenFields({
-          tool: "craft",
-          mode: "aborted",
-          executed: true,
-          aborted: true,
-          aborted_at_step: i + 1,
-          stop_job_issued: stopIssued,
-          abort_reason: `Safety stop triggered mid-craft during step ${i + 1} ("${step.recipe}"): ${loopSafety.stops.map((s) => s.reason).join(" ")}`,
-          safety_stops: loopSafety.stops,
-          completed_steps: completedSteps,
-          fuel_stacks_consumed: 0,
-          retryable: false,
-        });
       }
 
-      try {
-        indPoll =
-          await readBridge.callAllowlistedDownstream!<RawIndustryResponse>(
-            "list_industry",
+      if (fallbackToSmallerBatch) {
+        continue;
+      }
+
+      // Inspect start_job payload for non-throwing refusal/failure shapes before polling or collecting.
+      const startFailureReason = extractStartJobFailure(startRes);
+      if (startFailureReason !== null) {
+        const payloadMultiRejection =
+          batchRuns > 1 ? parseMultiRunRejection(startFailureReason) : null;
+        if (payloadMultiRejection) {
+          batchLimit = Math.max(
+            1,
+            Math.min(batchRuns - 1, payloadMultiRejection.maxRuns),
           );
+          stepMode = "sequential";
+          continue;
+        }
+        return abortPayload({
+          start_job_failed: true,
+          start_job_reason: startFailureReason,
+          abort_reason: `start_job failed for step ${i + 1} ("${step.recipe}") on ${step.facility}: ${startFailureReason}`,
+        });
+      }
+
+      let trackedJobId = extractJobId(startRes);
+      const startNote =
+        startRes &&
+        typeof startRes === "object" &&
+        typeof (startRes as Record<string, unknown>).note === "string" &&
+        ((startRes as Record<string, unknown>).note as string).trim().length > 0
+          ? ((startRes as Record<string, unknown>).note as string).trim()
+          : null;
+      const startResHasExplicitRuns =
+        startRes !== null &&
+        typeof startRes === "object" &&
+        (typeof (startRes as Record<string, unknown>).runs === "number" ||
+          (typeof (startRes as Record<string, unknown>).job === "object" &&
+            (startRes as Record<string, unknown>).job !== null &&
+            typeof (
+              (startRes as Record<string, unknown>).job as Record<string, unknown>
+            ).runs === "number"));
+
+      let actualRunsInJob = extractStartedRuns(startRes, batchRuns);
+      if (actualRunsInJob < batchRuns) {
+        // Facility started fewer runs than asked — switch cleanly to sequential batches of actualRunsInJob.
+        stepMode = "sequential";
+        batchLimit = actualRunsInJob;
+      }
+
+      // Confirm active job on list_industry (required whenever start_job lacks job_id,
+      // and always required to verify job reaches `ready` before collect_output).
+      let jobObservedOnFacility = false;
+      let lastObservedJob: Record<string, unknown> | null = null;
+      let missingJobPolls = 0;
+      let finished = false;
+      let countedDispatch = trackedJobId !== null;
+      if (countedDispatch) {
+        totalJobsDispatched++;
+      }
+
+      for (let poll = 0; poll < maxPollsPerStep; poll++) {
+        let loopSafety: SafetyCheckResult;
+        let indPoll: RawIndustryResponse;
+        try {
+          loopSafety = await checkSafetyStops(readBridge, options);
+        } catch (e) {
+          if (isPipeClosedError(e)) {
+            return abortPayload({
+              executed: true,
+              outcome_unknown: true,
+              job_id: trackedJobId,
+              abort_reason: `Downstream pipe closed during post-dispatch safety poll for step ${i + 1} ("${step.recipe}") — job was already dispatched; outcome is unknown (will not re-execute). Check ${step.facility} in-game.`,
+            });
+          }
+          throw e;
+        }
+        if (!loopSafety.safe) {
+          let stopIssued = false;
+          try {
+            await actionCaller.callActionTool("stop_job", {
+              module_id: facility.module_id,
+              now: false,
+            });
+            stopIssued = true;
+          } catch {
+            // Do not mask the safety stop reason if stop_job fails.
+          }
+          return abortPayload({
+            executed: true,
+            stop_job_issued: stopIssued,
+            job_id: trackedJobId,
+            abort_reason: `Safety stop triggered mid-craft during step ${i + 1} job ${stepJobsExecuted + 1} ("${step.recipe}"): ${loopSafety.stops.map((s) => s.reason).join(" ")}`,
+            safety_stops: loopSafety.stops,
+          });
+        }
+
+        try {
+          indPoll =
+            await readBridge.callAllowlistedDownstream!<RawIndustryResponse>(
+              "list_industry",
+            );
+        } catch (e) {
+          if (isPipeClosedError(e)) {
+            return abortPayload({
+              executed: true,
+              outcome_unknown: true,
+              job_id: trackedJobId,
+              abort_reason: `Downstream pipe closed while polling ${step.facility} for step ${i + 1} ("${step.recipe}") — job was already dispatched; outcome is unknown (will not re-execute). Check ${step.facility} in-game.`,
+            });
+          }
+          throw e;
+        }
+        const liveFac = (indPoll.modules ?? []).find(
+          (m) => String(m.module_id) === String(facility.module_id),
+        );
+        const job = liveFac?.job ?? null;
+
+        if (!job) {
+          if (!jobObservedOnFacility) {
+            missingJobPolls++;
+            if (missingJobPolls >= jobAppearMaxPolls) {
+              const reason =
+                trackedJobId !== null
+                  ? `start_job returned job_id ${trackedJobId} for "${step.recipe}" on ${step.facility}, but no active job appeared in list_industry after ${missingJobPolls} poll(s)${startNote ? ` (${startNote})` : ""}; refusing to call collect_output.`
+                  : `start_job returned without a job_id for "${step.recipe}" on ${step.facility} and no active job appeared in list_industry after ${missingJobPolls} poll(s)${startNote ? ` (${startNote})` : ""}; refusing to call collect_output.`;
+              return abortPayload({
+                start_job_failed: true,
+                start_job_reason: startNote ?? "no active job appeared on facility after start_job",
+                job_id: trackedJobId,
+                abort_reason: reason,
+              });
+            }
+            await sleep(pollIntervalMs);
+            continue;
+          }
+
+          // A job was previously observed active, then disappeared before reaching ready state.
+          return abortPayload({
+            executed: true,
+            job_id: trackedJobId,
+            abort_reason: `Active job${trackedJobId !== null ? ` (${trackedJobId})` : ""} for "${step.recipe}" on ${step.facility} disappeared from list_industry before reaching ready state; refusing to call collect_output.`,
+          });
+        }
+
+        // Active or ready job confirmed on facility.
+        jobObservedOnFacility = true;
+        lastObservedJob = job;
+        trackedJobId = trackedJobId ?? extractJobId(job);
+        if (!countedDispatch) {
+          countedDispatch = true;
+          totalJobsDispatched++;
+        }
+
+        if (!startResHasExplicitRuns) {
+          const liveRuns = finiteNum(job.runs);
+          if (liveRuns !== null && liveRuns >= 1 && liveRuns < batchRuns) {
+            actualRunsInJob = Math.floor(liveRuns);
+            stepMode = "sequential";
+            batchLimit = actualRunsInJob;
+          }
+        }
+
+        const failedStatus = isJobFailed(job);
+        if (failedStatus) {
+          return abortPayload({
+            executed: true,
+            job_id: trackedJobId,
+            abort_reason: `Job for "${step.recipe}" on ${step.facility} entered status "${failedStatus}"; stopping with no retry.`,
+          });
+        }
+
+        if (isJobFinished(job)) {
+          finished = true;
+          break;
+        }
+
+        await sleep(pollIntervalMs);
+      }
+
+      if (!finished || !jobObservedOnFacility || !lastObservedJob || !isJobFinished(lastObservedJob)) {
+        return abortPayload({
+          executed: countedDispatch || totalJobsDispatched > 0 || completedSteps.length > 0,
+          job_id: trackedJobId,
+          abort_reason: !jobObservedOnFacility
+            ? `No active job was ever observed on ${step.facility} for step ${i + 1} ("${step.recipe}"); refusing to call collect_output.`
+            : `Timed out waiting for step ${i + 1} job ${stepJobsExecuted + 1} ("${step.recipe}") after ${maxPollsPerStep} polls; refusing to call collect_output — check the facility in-game.`,
+        });
+      }
+
+      for (const id of selection.itemIds) {
+        const key = String(id);
+        if (!seenStepItemIds.has(key)) {
+          seenStepItemIds.add(key);
+          stepItemIdsUsed.push(id);
+        }
+      }
+      if (trackedJobId !== null) {
+        stepJobIds.push(trackedJobId);
+      }
+
+      // Collect output into ship cargo (destination_id: 0) ONLY after a real job
+      // was confirmed on the facility and reached ready/finished state.
+      try {
+        await actionCaller.callActionTool("collect_output", {
+          module_id: facility.module_id,
+          destination_id: 0,
+        });
       } catch (e) {
         if (isPipeClosedError(e)) {
-          return stripForbiddenFields({
-            tool: "craft",
-            mode: "aborted",
+          return abortPayload({
             executed: true,
             outcome_unknown: true,
-            aborted: true,
-            aborted_at_step: i + 1,
-            abort_reason: `Downstream pipe closed while polling ${step.facility} for step ${i + 1} ("${step.recipe}") — job was already dispatched; outcome is unknown (will not re-execute). Check ${step.facility} in-game.`,
-            completed_steps: completedSteps,
-            fuel_stacks_consumed: 0,
-            retryable: false,
+            job_id: trackedJobId,
+            abort_reason: `Downstream pipe closed during collect_output for step ${i + 1} ("${step.recipe}") — job completed on ${step.facility}; outcome of collection is unknown (will not re-execute). Check ${step.facility} in-game.`,
           });
         }
         throw e;
       }
-      const liveFac = (indPoll.modules ?? []).find(
-        (m) => String(m.module_id) === String(facility.module_id),
-      );
-      const job = liveFac?.job ?? null;
 
-      const failedStatus = isJobFailed(job);
-      if (failedStatus) {
-        return stripForbiddenFields({
-          tool: "craft",
-          mode: "aborted",
-          executed: true,
-          aborted: true,
-          aborted_at_step: i + 1,
-          abort_reason: `Job for "${step.recipe}" on ${step.facility} entered status "${failedStatus}"; stopping with no retry.`,
-          completed_steps: completedSteps,
-          fuel_stacks_consumed: 0,
-          retryable: false,
-        });
-      }
+      runsCompletedInStep += actualRunsInJob;
+      stepJobsExecuted += 1;
+      const remainingAfter = Math.max(0, step.runs - runsCompletedInStep);
+      const effectiveBatch = batchLimit ?? Math.max(1, actualRunsInJob);
+      const jobsEstimated =
+        stepJobsExecuted +
+        (remainingAfter > 0 ? Math.ceil(remainingAfter / effectiveBatch) : 0);
 
-      if (isJobFinished(job)) {
-        finished = true;
-        break;
-      }
-
-      await sleep(pollIntervalMs);
-    }
-
-    if (!finished) {
-      return stripForbiddenFields({
-        tool: "craft",
-        mode: "aborted",
-        executed: true,
-        aborted: true,
-        aborted_at_step: i + 1,
-        abort_reason: `Timed out waiting for step ${i + 1} ("${step.recipe}") after ${maxPollsPerStep} polls; check the facility in-game.`,
-        completed_steps: completedSteps,
-        fuel_stacks_consumed: 0,
-        retryable: false,
-      });
-    }
-
-    // Collect output into ship cargo (destination_id: 0) before the next dependent step.
-    try {
-      await actionCaller.callActionTool("collect_output", {
-        module_id: facility.module_id,
-        destination_id: 0,
-      });
-    } catch (e) {
-      if (isPipeClosedError(e)) {
-        return stripForbiddenFields({
-          tool: "craft",
-          mode: "aborted",
-          executed: true,
-          outcome_unknown: true,
-          aborted: true,
-          aborted_at_step: i + 1,
-          abort_reason: `Downstream pipe closed during collect_output for step ${i + 1} ("${step.recipe}") — job completed on ${step.facility}; outcome of collection is unknown (will not re-execute). Check ${step.facility} in-game.`,
-          completed_steps: completedSteps,
-          fuel_stacks_consumed: 0,
-          retryable: false,
-        });
-      }
-      throw e;
+      const report: CraftProgressReport = {
+        step: i + 1,
+        total_steps: plan.steps.length,
+        facility: step.facility,
+        recipe: step.recipe,
+        ...(trackedJobId !== null ? { job_id: trackedJobId } : {}),
+        execution_mode: stepMode,
+        job_index: stepJobsExecuted,
+        jobs_estimated: jobsEstimated,
+        runs_in_job: actualRunsInJob,
+        runs_completed: runsCompletedInStep,
+        runs_total: step.runs,
+        collected: true,
+        message:
+          stepMode === "sequential"
+            ? `Job ${stepJobsExecuted}/${jobsEstimated}: ${step.recipe} on ${step.facility} (${runsCompletedInStep}/${step.runs} run(s) completed and collected)`
+            : `${step.recipe} on ${step.facility}: ${runsCompletedInStep}/${step.runs} run(s) completed in 1 multi-run job and collected`,
+      };
+      progressReports.push(report);
+      options.onProgress?.(report);
     }
 
     completedSteps.push({
@@ -1322,12 +1782,19 @@ export async function runCraftAction(
       facility: step.facility,
       recipe: step.recipe,
       runs: step.runs,
-      item_ids_used: selection.itemIds,
+      jobs_executed: stepJobsExecuted,
+      execution_mode: stepMode,
+      ...(stepJobIds.length > 0 ? { job_ids: stepJobIds } : {}),
+      item_ids_used: stepItemIdsUsed,
       collected: true,
     });
   }
 
   const finalSafety = await checkSafetyStops(readBridge, options);
+  const finalRunsCompleted =
+    completedSteps.length > 0
+      ? completedSteps[completedSteps.length - 1].runs
+      : 0;
   return stripForbiddenFields({
     tool: "craft",
     mode: "executed",
@@ -1335,7 +1802,10 @@ export async function runCraftAction(
     aborted: false,
     target,
     quantity,
+    runs: targetRuns,
+    runs_completed: finalRunsCompleted,
     completed_steps: completedSteps,
+    progress: progressReports,
     fuel_stacks_consumed: 0,
     safety_check: finalSafety,
   });

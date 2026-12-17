@@ -9400,3 +9400,928 @@ describe("Downstream pipe resilience, reconnect retry, no double-execute, and ca
     }
   });
 });
+
+describe("Craft quantity & runs handling (23 Bloom scaling, multi-run, sequential fallback)", () => {
+  const bloomCatalog = {
+    facilities: [
+      {
+        facility: { module_id: 901, name: "Emergency Processor", online: true },
+        recipes: [
+          {
+            recipe_id: 5023,
+            name: "Process Bloom",
+            kind: "refine",
+            run_seconds: 15,
+            inputs_per_run: [
+              { index: 0, type_id: 7701, name: "Bloom", per_run: 2, unit: "kg" },
+            ],
+            outputs_per_run: [
+              { index: 0, type_id: 7702, name: "Bloom Ash", per_run: 5, unit: "kg" },
+              { index: 1, type_id: 7703, name: "Carbon", per_run: 3, unit: "kg" },
+            ],
+          },
+        ],
+      },
+    ],
+    cargo: [
+      { item_id: "fuel-1", type_id: 7701, type_name: "Bloom", quantity: 500, unit: "kg", is_fuel: true },
+      { item_id: "bloom-1", type_id: 7701, type_name: "Bloom", quantity: 60, unit: "kg", is_fuel: false },
+    ],
+  };
+
+  it("scales plan_craft for quantity 23 and runs 23 (inputs, outputs, total time, and partial preview scaling)", async () => {
+    // 1. quantity: 23 on refine recipe "Process Bloom" scales to exactly 23 runs (not divided by 5 kg output/run).
+    const planByQty = await buildCraftPlan(bloomCatalog, "Bloom", 23);
+    assert.equal(planByQty.found, true);
+    assert.equal(planByQty.quantity, 23);
+    assert.equal(planByQty.runs, 23);
+    assert.equal(planByQty.total_runs, 23);
+    assert.equal(planByQty.steps.length, 1);
+    assert.equal(planByQty.steps[0].runs, 23);
+    assert.equal(planByQty.steps[0].inputs[0].required, 46);
+    assert.equal(planByQty.steps[0].inputs[0].from_cargo, 46);
+    assert.equal(planByQty.steps[0].inputs[0].to_gather, 0);
+    assert.equal(planByQty.steps[0].inputs[0].per_run, 2);
+    assert.equal(planByQty.steps[0].outputs[0].quantity, 115);
+    assert.equal(planByQty.steps[0].outputs[1].quantity, 69);
+    assert.equal(planByQty.steps[0].time_seconds, 345);
+    assert.equal(planByQty.total_time_seconds, 345);
+    assert.equal(planByQty.shopping_list.length, 0);
+
+    // 2. Explicit runs: 23 also scales identically even when facility preview_recipe caps at max_runs: 5.
+    const planWithCappedPreview = await buildCraftPlan(
+      bloomCatalog,
+      "Bloom",
+      1,
+      async () => ({
+        runs: 5,
+        max_runs: 5,
+        seconds: 75,
+        outputs: [
+          { type_id: 7702, type_name: "Bloom Ash", quantity: 25, unit: "kg" },
+          { type_id: 7703, type_name: "Carbon", quantity: 15, unit: "kg" },
+        ],
+      }),
+      { runs: 23 },
+    );
+    assert.equal(planWithCappedPreview.runs, 23);
+    assert.equal(planWithCappedPreview.steps[0].runs, 23);
+    assert.equal(planWithCappedPreview.steps[0].max_runs_per_job, 5);
+    assert.equal(planWithCappedPreview.steps[0].outputs[0].quantity, 115);
+    assert.equal(planWithCappedPreview.steps[0].outputs[1].quantity, 69);
+    assert.equal(planWithCappedPreview.steps[0].time_seconds, 345);
+    assert.equal(planWithCappedPreview.total_time_seconds, 345);
+    assert.equal(planWithCappedPreview.steps[0].yield_source, "estimate");
+    assert.match(planWithCappedPreview.steps[0].estimate_note ?? "", /Scaled from 5-run/);
+
+    // 3. MCP plan_craft tool accepts runs: 23 directly end-to-end.
+    const harness = await createMockDownstreamHarness({
+      list_industry: {
+        handler: () => ({
+          payload: {
+            modules: [{ module_id: 901, name: "Emergency Processor", online: true, job: null }],
+          },
+        }),
+      },
+      list_recipes: {
+        inputSchema: {
+          module_id: z.union([z.number(), z.string()]).optional(),
+          only_runnable: z.boolean().optional(),
+        },
+        handler: () => ({
+          payload: {
+            module_id: 901,
+            recipes: bloomCatalog.facilities[0].recipes,
+          },
+        }),
+      },
+      list_cargo: {
+        handler: () => ({
+          payload: { items: bloomCatalog.cargo },
+        }),
+      },
+      preview_recipe: {
+        inputSchema: {
+          module_id: z.union([z.number(), z.string()]).optional(),
+          recipe_id: z.union([z.number(), z.string()]).optional(),
+          item_ids: z.array(z.union([z.number(), z.string()])).optional(),
+          runs: z.number().optional(),
+        },
+        handler: (args) => ({
+          payload: {
+            runs: Number(args.runs ?? 1),
+            max_runs: 50,
+            seconds: 15 * Number(args.runs ?? 1),
+            outputs: [
+              { type_id: 7702, type_name: "Bloom Ash", quantity: 5 * Number(args.runs ?? 1), unit: "kg" },
+              { type_id: 7703, type_name: "Carbon", quantity: 3 * Number(args.runs ?? 1), unit: "kg" },
+            ],
+          },
+        }),
+      },
+    });
+    try {
+      const mcpRes = await harness.client.callTool({
+        name: "plan_craft",
+        arguments: { target: "Bloom", runs: 23 },
+      });
+      assert.notEqual(mcpRes.isError, true);
+      const parsed = JSON.parse(getTextContent(mcpRes)) as {
+        runs: number;
+        total_time_seconds: number;
+        steps: Array<{
+          runs: number;
+          inputs: Array<{ required: number }>;
+          outputs: Array<{ quantity: number }>;
+        }>;
+      };
+      assert.equal(parsed.runs, 23);
+      assert.equal(parsed.total_time_seconds, 345);
+      assert.equal(parsed.steps[0].runs, 23);
+      assert.equal(parsed.steps[0].inputs[0].required, 46);
+      assert.equal(parsed.steps[0].outputs[0].quantity, 115);
+      assert.equal(parsed.steps[0].outputs[1].quantity, 69);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it("craft dry-run preview scales runs, inputs, expected outputs, and total time to 23 with zero mutations", async () => {
+    const plan = await buildCraftPlan(bloomCatalog, "Bloom", 23);
+    const readBridge: Bridge = {
+      async connect() {},
+      async capabilities() {
+        return [];
+      },
+      async request<T>(method: string, params?: Record<string, unknown>): Promise<T> {
+        if (method === "plan_craft") {
+          assert.equal(params?.runs ?? params?.quantity, 23);
+          return plan as T;
+        }
+        throw new BridgeError("capability_unavailable", method);
+      },
+      async callAllowlistedDownstream<T>(toolName: string): Promise<T> {
+        if (toolName === "get_vitals") {
+          return { hull_hp: 2000, hull_damage: 0, fuel: 1500, fuel_capacity: 2000, fuel_minutes_left: 400 } as T;
+        }
+        if (toolName === "get_temperature") {
+          return { internal: 300, external: 280, overheat_at: 500, state: "nominal" } as T;
+        }
+        if (toolName === "list_targets") {
+          return { attacking_me: [], targeted_by: [] } as T;
+        }
+        throw new BridgeError("capability_unavailable", toolName);
+      },
+    };
+
+    const actionCalls: string[] = [];
+    const actionCaller = {
+      async connect() {},
+      async callActionTool<T>(name: string): Promise<T> {
+        actionCalls.push(name);
+        return {} as T;
+      },
+    };
+
+    const dryRun = (await runCraftAction(
+      readBridge,
+      actionCaller,
+      { target: "Bloom", runs: 23, quantity: 23, confirm: false },
+    )) as {
+      mode: string;
+      executed: boolean;
+      can_execute_now: boolean;
+      runs: number;
+      total_runs: number;
+      total_time_seconds: number;
+      inputs_consumed: Array<{ name: string; required: number; is_fuel: boolean }>;
+      outputs_expected: Array<{ name: string; quantity: number }>;
+      what_would_happen: string[];
+      fuel_impact: { fuel_stacks_consumed: number };
+    };
+
+    assert.equal(dryRun.mode, "dry_run");
+    assert.equal(dryRun.executed, false);
+    assert.equal(dryRun.can_execute_now, true);
+    assert.equal(dryRun.runs, 23);
+    assert.equal(dryRun.total_runs, 23);
+    assert.equal(dryRun.total_time_seconds, 345);
+    assert.equal(dryRun.inputs_consumed[0].name, "Bloom");
+    assert.equal(dryRun.inputs_consumed[0].required, 46);
+    assert.equal(dryRun.inputs_consumed[0].is_fuel, false);
+    assert.equal(dryRun.outputs_expected[0].name, "Bloom Ash");
+    assert.equal(dryRun.outputs_expected[0].quantity, 115);
+    assert.equal(dryRun.outputs_expected[1].name, "Carbon");
+    assert.equal(dryRun.outputs_expected[1].quantity, 69);
+    assert.match(dryRun.what_would_happen[0], /23 run\(s\).*345s/);
+    assert.equal(dryRun.fuel_impact.fuel_stacks_consumed, 0);
+    assert.deepEqual(actionCalls, []);
+  });
+
+  it("confirmed craft executes all 23 runs in ONE multi-run start_job when facility supports multi-run", async () => {
+    const plan = await buildCraftPlan(bloomCatalog, "Bloom", 23);
+    let activeJob: Record<string, unknown> | null = null;
+    let pollStep = 0;
+
+    const readBridge: Bridge = {
+      async connect() {},
+      async capabilities() {
+        return [];
+      },
+      async request<T>(method: string): Promise<T> {
+        if (method === "plan_craft") return plan as T;
+        throw new BridgeError("capability_unavailable", method);
+      },
+      async callAllowlistedDownstream<T>(toolName: string): Promise<T> {
+        if (toolName === "get_vitals") {
+          return { hull_hp: 2000, hull_damage: 0, fuel: 1500, fuel_capacity: 2000, fuel_minutes_left: 400 } as T;
+        }
+        if (toolName === "get_temperature") {
+          return { internal: 310, external: 280, overheat_at: 500, state: "nominal" } as T;
+        }
+        if (toolName === "list_targets") {
+          return { attacking_me: [], targeted_by: [] } as T;
+        }
+        if (toolName === "list_industry") {
+          if (activeJob) {
+            pollStep++;
+            if (pollStep >= 2) {
+              activeJob = { state: "ready", seconds_left: 0 };
+            }
+          }
+          return {
+            modules: [{ module_id: 901, name: "Emergency Processor", online: true, job: activeJob }],
+          } as T;
+        }
+        if (toolName === "list_cargo") {
+          return { items: bloomCatalog.cargo } as T;
+        }
+        throw new BridgeError("capability_unavailable", toolName);
+      },
+    };
+
+    const startJobCalls: Array<Record<string, unknown>> = [];
+    let collectCount = 0;
+    const actionCaller = {
+      async connect() {},
+      async callActionTool<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {
+        if (name === "start_job") {
+          startJobCalls.push(args);
+          activeJob = { state: "running", seconds_left: 345 };
+          pollStep = 0;
+          return { runs: args.runs } as T;
+        }
+        if (name === "collect_output") {
+          collectCount++;
+          activeJob = null;
+          return { collected: true } as T;
+        }
+        throw new BridgeError("capability_unavailable", name);
+      },
+    };
+
+    const progressSeen: Array<{ runs_completed: number; runs_total: number; execution_mode: string }> = [];
+    const res = (await runCraftAction(
+      readBridge,
+      actionCaller,
+      { target: "Bloom", runs: 23, confirm: true },
+      {
+        pollIntervalMs: 1,
+        maxPollsPerStep: 10,
+        sleep: async () => {},
+        onProgress: (p) => progressSeen.push(p),
+      },
+    )) as {
+      mode: string;
+      executed: boolean;
+      runs: number;
+      runs_completed: number;
+      completed_steps: Array<{ runs: number; jobs_executed: number; execution_mode: string; item_ids_used: unknown[] }>;
+      progress: Array<{ runs_completed: number; runs_total: number; execution_mode: string }>;
+      fuel_stacks_consumed: number;
+    };
+
+    assert.equal(res.mode, "executed");
+    assert.equal(res.executed, true);
+    assert.equal(res.runs, 23);
+    assert.equal(res.runs_completed, 23);
+    assert.equal(startJobCalls.length, 1, "must execute all 23 runs in a single multi-run start_job");
+    assert.equal(startJobCalls[0].runs, 23);
+    assert.deepEqual(startJobCalls[0].item_ids, ["bloom-1"]);
+    assert.equal(collectCount, 1);
+    assert.equal(res.completed_steps[0].execution_mode, "multi_run");
+    assert.equal(res.completed_steps[0].jobs_executed, 1);
+    assert.equal(res.progress.length, 1);
+    assert.equal(progressSeen.length, 1);
+    assert.equal(progressSeen[0].runs_completed, 23);
+    assert.equal(res.fuel_stacks_consumed, 0);
+  });
+
+  it("falls back to sequential jobs with progress reports and safety polling between runs when facility rejects multi-run or caps runs", async () => {
+    const plan = await buildCraftPlan(bloomCatalog, "Bloom", 23);
+
+    // Case A: start_job rejects runs: 23 with too_many_runs (max_runs: 1) -> executes 23 sequential jobs,
+    // re-selecting depleting non-fuel cargo and polling safety stops before every job.
+    let remainingBloomKg = 46; // exact non-fuel Bloom for 23 runs (2 kg/run)
+    let activeJob: Record<string, unknown> | null = null;
+    let safetyPollCount = 0;
+
+    const seqBridge: Bridge = {
+      async connect() {},
+      async capabilities() {
+        return [];
+      },
+      async request<T>(method: string): Promise<T> {
+        if (method === "plan_craft") return plan as T;
+        throw new BridgeError("capability_unavailable", method);
+      },
+      async callAllowlistedDownstream<T>(toolName: string): Promise<T> {
+        if (toolName === "get_vitals") {
+          safetyPollCount++;
+          return { hull_hp: 2000, hull_damage: 0, fuel: 1500, fuel_capacity: 2000, fuel_minutes_left: 400 } as T;
+        }
+        if (toolName === "get_temperature") {
+          return { internal: 320, external: 280, overheat_at: 500, state: "nominal" } as T;
+        }
+        if (toolName === "list_targets") {
+          return { attacking_me: [], targeted_by: [] } as T;
+        }
+        if (toolName === "list_industry") {
+          if (activeJob) {
+            activeJob = { state: "ready", seconds_left: 0 };
+          }
+          return {
+            modules: [{ module_id: 901, name: "Emergency Processor", online: true, job: activeJob }],
+          } as T;
+        }
+        if (toolName === "list_cargo") {
+          return {
+            items: [
+              { item_id: "fuel-1", type_id: 7701, type_name: "Bloom", quantity: 500, unit: "kg", is_fuel: true },
+              { item_id: "bloom-1", type_id: 7701, type_name: "Bloom", quantity: remainingBloomKg, unit: "kg", is_fuel: false },
+            ],
+          } as T;
+        }
+        throw new BridgeError("capability_unavailable", toolName);
+      },
+    };
+
+    const startRunsLog: number[] = [];
+    let collectCalls = 0;
+    const seqCaller = {
+      async connect() {},
+      async callActionTool<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {
+        if (name === "start_job") {
+          const r = Number(args.runs ?? 1);
+          startRunsLog.push(r);
+          if (r > 1) {
+            throw new BridgeError(
+              "capability_unavailable",
+              "Downstream tool \"start_job\" refused: too_many_runs (max_runs: 1)",
+            );
+          }
+          assert.deepEqual(args.item_ids, ["bloom-1"], "must exclude fuel stack on every sequential job");
+          remainingBloomKg -= 2;
+          activeJob = { state: "running", seconds_left: 15 };
+          return { runs: 1 } as T;
+        }
+        if (name === "collect_output") {
+          collectCalls++;
+          activeJob = null;
+          return { collected: true } as T;
+        }
+        throw new BridgeError("capability_unavailable", name);
+      },
+    };
+
+    const progressEvents: Array<{ job_index: number; runs_completed: number; runs_total: number; execution_mode: string }> = [];
+    const seqRes = (await runCraftAction(
+      seqBridge,
+      seqCaller,
+      { target: "Bloom", quantity: 23, confirm: true },
+      {
+        pollIntervalMs: 1,
+        maxPollsPerStep: 5,
+        sleep: async () => {},
+        onProgress: (p) => progressEvents.push(p),
+      },
+    )) as {
+      mode: string;
+      executed: boolean;
+      runs: number;
+      runs_completed: number;
+      completed_steps: Array<{ runs: number; jobs_executed: number; execution_mode: string }>;
+      progress: Array<{ job_index: number; runs_completed: number; runs_total: number }>;
+    };
+
+    assert.equal(seqRes.mode, "executed");
+    assert.equal(seqRes.runs, 23);
+    assert.equal(seqRes.runs_completed, 23);
+    assert.equal(remainingBloomKg, 0);
+    assert.equal(startRunsLog[0], 23, "tries multi-run first");
+    assert.equal(startRunsLog.length, 24, "1 probe + 23 sequential single-run jobs");
+    assert.equal(startRunsLog.slice(1).every((r) => r === 1), true);
+    assert.equal(collectCalls, 23);
+    assert.equal(seqRes.completed_steps[0].execution_mode, "sequential");
+    assert.equal(seqRes.completed_steps[0].jobs_executed, 23);
+    assert.equal(progressEvents.length, 23);
+    assert.equal(progressEvents[0].runs_completed, 1);
+    assert.equal(progressEvents[22].runs_completed, 23);
+    assert.equal(progressEvents.every((p) => p.execution_mode === "sequential"), true);
+    // Safety polled pre-flight + before every sequential job + inside job wait loop + final.
+    assert.ok(safetyPollCount >= 47, `Expected safety polling between every sequential job, got ${safetyPollCount}`);
+
+    // Case B: Facility starts 5 of 23 runs, then overheat triggers BEFORE sequential job #2 -> aborts cleanly with 5/23 completed.
+    let caseBJobs = 0;
+    let caseBActive: Record<string, unknown> | null = null;
+    const overheatBridge: Bridge = {
+      ...seqBridge,
+      async callAllowlistedDownstream<T>(toolName: string): Promise<T> {
+        if (toolName === "get_temperature") {
+          return {
+            internal: caseBJobs >= 1 && caseBActive === null ? 540 : 320,
+            external: 280,
+            overheat_at: 500,
+            state: caseBJobs >= 1 && caseBActive === null ? "overheated" : "nominal",
+          } as T;
+        }
+        if (toolName === "list_industry") {
+          if (caseBActive) caseBActive = { state: "ready", seconds_left: 0 };
+          return {
+            modules: [{ module_id: 901, name: "Emergency Processor", online: true, job: caseBActive }],
+          } as T;
+        }
+        if (toolName === "list_cargo") {
+          return {
+            items: [{ item_id: "bloom-1", type_id: 7701, type_name: "Bloom", quantity: 60, unit: "kg", is_fuel: false }],
+          } as T;
+        }
+        return seqBridge.callAllowlistedDownstream!(toolName);
+      },
+    };
+    const caseBStartCalls: number[] = [];
+    const overheatCaller = {
+      async connect() {},
+      async callActionTool<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {
+        if (name === "start_job") {
+          caseBJobs++;
+          caseBStartCalls.push(Number(args.runs ?? 1));
+          caseBActive = { state: "running", seconds_left: 75 };
+          return { runs: 5, runs_requested: 23, note: "capped to 5" } as T;
+        }
+        if (name === "collect_output") {
+          caseBActive = null;
+          return { collected: true } as T;
+        }
+        throw new BridgeError("capability_unavailable", name);
+      },
+    };
+
+    const abortedRes = (await runCraftAction(
+      overheatBridge,
+      overheatCaller,
+      { target: "Bloom", runs: 23, confirm: true },
+      { pollIntervalMs: 1, maxPollsPerStep: 5, sleep: async () => {} },
+    )) as {
+      mode: string;
+      aborted: boolean;
+      runs_completed: number;
+      safety_stops: Array<{ code: string }>;
+      progress: Array<{ runs_completed: number; runs_total: number }>;
+    };
+
+    assert.equal(abortedRes.mode, "aborted");
+    assert.equal(abortedRes.aborted, true);
+    assert.equal(abortedRes.runs_completed, 5);
+    assert.equal(abortedRes.safety_stops[0].code, "overheat");
+    assert.equal(abortedRes.progress.length, 1);
+    assert.equal(abortedRes.progress[0].runs_completed, 5);
+    assert.deepEqual(caseBStartCalls, [23], "must stop before starting job #2 when overheat triggers between jobs");
+  });
+});
+
+describe("Craft job sequencing & collect_output guard (live no-job_id shape + failure reporting)", () => {
+  // Mirrors live Emergency Processor Bloom refine recipe (recipe_id: 22, max_runs: 25, run_seconds: 1).
+  const liveBloomCatalog = {
+    facilities: [
+      {
+        facility: { module_id: 1000000766095, name: "Emergency Processor", online: true },
+        recipes: [
+          {
+            recipe_id: 22,
+            name: "Bloom",
+            kind: "refine",
+            max_runs: 25,
+            run_seconds: 1,
+            inputs_per_run: [
+              { index: 0, type_id: 97947, name: "Bloom", per_run: 1, unit: "units" },
+            ],
+            outputs_per_run: [
+              { index: 0, type_id: 96710, name: "Nickel-iron", per_run: 6664, unit: "kg" },
+              { index: 1, type_id: 96707, name: "Iron sulfide", per_run: 293, unit: "kg" },
+              { index: 2, type_id: 96716, name: "Tetrataenite", per_run: 177, unit: "kg" },
+              { index: 3, type_id: 96712, name: "Schreibersite", per_run: 287, unit: "kg" },
+            ],
+          },
+        ],
+      },
+    ],
+    cargo: [
+      { item_id: "bloom-fuel", type_id: 97947, type_name: "Bloom", quantity: 100, unit: "units", is_fuel: true },
+      { item_id: "bloom-live", type_id: 97947, type_name: "Bloom", quantity: 35, unit: "units", is_fuel: false },
+    ],
+  };
+
+  it("handles live start_job shape with NO job_id: waits for active job in list_industry, never collects while null or still running, captures job_id, then collects on ready", async () => {
+    const plan = await buildCraftPlan(liveBloomCatalog, "Bloom", 23);
+    let postStartIndustryPolls = 0;
+    let started = false;
+    const callSequence: string[] = [];
+
+    const readBridge: Bridge = {
+      async connect() {},
+      async capabilities() {
+        return [];
+      },
+      async request<T>(method: string): Promise<T> {
+        if (method === "plan_craft") return plan as T;
+        throw new BridgeError("capability_unavailable", method);
+      },
+      async callAllowlistedDownstream<T>(toolName: string): Promise<T> {
+        if (toolName === "get_vitals") {
+          return { hull_hp: 2000, hull_damage: 0, fuel: 1500, fuel_capacity: 2000, fuel_minutes_left: 400 } as T;
+        }
+        if (toolName === "get_temperature") {
+          return { internal: 300, external: 280, overheat_at: 500, state: "nominal" } as T;
+        }
+        if (toolName === "list_targets") {
+          return { attacking_me: [], targeted_by: [] } as T;
+        }
+        if (toolName === "list_cargo") {
+          return { items: liveBloomCatalog.cargo } as T;
+        }
+        if (toolName === "list_industry") {
+          if (!started) {
+            return {
+              modules: [{ module_id: 1000000766095, name: "Emergency Processor", online: true, job: null }],
+            } as T;
+          }
+          postStartIndustryPolls++;
+          // Polls 1-2: live replication lag (job still null) -> MUST keep polling, NOT call collect_output!
+          // Poll 3: job appears active ("running", 10/23 done) with job_id.
+          // Poll 4: job still "running" even with seconds_left: 0 -> MUST NOT collect until state === "ready"!
+          // Poll 5: job reaches state "ready" -> now safe to collect_output.
+          let job: Record<string, unknown> | null = null;
+          if (postStartIndustryPolls === 3) {
+            job = { job_id: "job-bloom-23", recipe: "Bloom", state: "running", runs: 23, runs_done: 10, seconds_left: 13 };
+          } else if (postStartIndustryPolls === 4) {
+            job = { job_id: "job-bloom-23", recipe: "Bloom", state: "running", runs: 23, runs_done: 23, seconds_left: 0 };
+          } else if (postStartIndustryPolls >= 5) {
+            job = { job_id: "job-bloom-23", recipe: "Bloom", state: "ready", runs: 23, runs_done: 23, seconds_left: 0 };
+          }
+          callSequence.push(`list_industry:${job ? String(job.state) : "null"}`);
+          return {
+            modules: [{ module_id: 1000000766095, name: "Emergency Processor", online: true, job }],
+          } as T;
+        }
+        throw new BridgeError("capability_unavailable", toolName);
+      },
+    };
+
+    const actionCaller = {
+      async connect() {},
+      async callActionTool<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {
+        callSequence.push(name);
+        if (name === "start_job") {
+          started = true;
+          // Exact live Ghost Protocol preview-like response shape: NO job_id field!
+          return {
+            runs: args.runs,
+            max_runs: 25,
+            seconds: 23,
+            inputs: [{ draws: [{ item_id: "bloom-live", takes: 23, holds: 35 }] }],
+            outputs: [{ type_id: 96710, type_name: "Nickel-iron", quantity: 153272, unit: "kg" }],
+          } as T;
+        }
+        if (name === "collect_output") {
+          assert.equal(postStartIndustryPolls, 5, "collect_output must ONLY run after list_industry confirms state === ready");
+          return { items: [{ type_name: "Nickel-iron", quantity: 153272 }] } as T;
+        }
+        throw new BridgeError("capability_unavailable", name);
+      },
+    };
+
+    const res = (await runCraftAction(
+      readBridge,
+      actionCaller,
+      { target: "Bloom", runs: 23, confirm: true },
+      { pollIntervalMs: 1, maxPollsPerStep: 10, jobAppearMaxPolls: 5, sleep: async () => {} },
+    )) as {
+      mode: string;
+      executed: boolean;
+      runs_completed: number;
+      completed_steps: Array<{ job_ids?: Array<number | string>; runs: number; collected: boolean }>;
+      progress: Array<{ job_id?: number | string | null; runs_completed: number }>;
+    };
+
+    assert.equal(res.mode, "executed");
+    assert.equal(res.executed, true);
+    assert.equal(res.runs_completed, 23);
+    assert.deepEqual(res.completed_steps[0].job_ids, ["job-bloom-23"]);
+    assert.equal(res.progress[0].job_id, "job-bloom-23");
+    assert.deepEqual(callSequence, [
+      "start_job",
+      "list_industry:null",
+      "list_industry:null",
+      "list_industry:running",
+      "list_industry:running",
+      "list_industry:ready",
+      "collect_output",
+    ]);
+  });
+
+  it("collect_output guard: never calls collect_output when start_job fails, returns no job, or job vanishes before ready; reports failure reason", async () => {
+    const plan = await buildCraftPlan(liveBloomCatalog, "Bloom", 23);
+
+    const makeBaseBridge = (industryJobFn: (poll: number) => Record<string, unknown> | null): Bridge => {
+      let poll = 0;
+      return {
+        async connect() {},
+        async capabilities() {
+          return [];
+        },
+        async request<T>(method: string): Promise<T> {
+          if (method === "plan_craft") return plan as T;
+          throw new BridgeError("capability_unavailable", method);
+        },
+        async callAllowlistedDownstream<T>(toolName: string): Promise<T> {
+          if (toolName === "get_vitals") {
+            return { hull_hp: 2000, hull_damage: 0, fuel: 1500, fuel_capacity: 2000, fuel_minutes_left: 400 } as T;
+          }
+          if (toolName === "get_temperature") {
+            return { internal: 300, external: 280, overheat_at: 500, state: "nominal" } as T;
+          }
+          if (toolName === "list_targets") {
+            return { attacking_me: [], targeted_by: [] } as T;
+          }
+          if (toolName === "list_cargo") {
+            return { items: liveBloomCatalog.cargo } as T;
+          }
+          if (toolName === "list_industry") {
+            const job = poll === 0 ? null : industryJobFn(poll);
+            poll++;
+            return {
+              modules: [{ module_id: 1000000766095, name: "Emergency Processor", online: true, job }],
+            } as T;
+          }
+          throw new BridgeError("capability_unavailable", toolName);
+        },
+      };
+    };
+
+    // Case 1: start_job returns non-throwing failure shape (not_started) -> never calls collect_output, reports reason.
+    let collectCalls1 = 0;
+    const res1 = (await runCraftAction(
+      makeBaseBridge(() => null),
+      {
+        async connect() {},
+        async callActionTool<T>(name: string): Promise<T> {
+          if (name === "collect_output") collectCalls1++;
+          return {
+            game_error: "not_started",
+            message: "the game answered without a job and none appeared: nothing was taken",
+          } as T;
+        },
+      },
+      { target: "Bloom", runs: 23, confirm: true },
+      { pollIntervalMs: 1, maxPollsPerStep: 5, jobAppearMaxPolls: 3, sleep: async () => {} },
+    )) as { mode: string; executed: boolean; start_job_failed: boolean; abort_reason: string };
+    assert.equal(res1.mode, "aborted");
+    assert.equal(res1.executed, false);
+    assert.equal(res1.start_job_failed, true);
+    assert.match(res1.abort_reason, /not_started/i);
+    assert.equal(collectCalls1, 0, "must NEVER call collect_output when start_job fails");
+
+    // Case 2: start_job throws a game refusal (missing_input) -> aborts cleanly with reason, never calls collect_output.
+    let collectCalls2 = 0;
+    const res2 = (await runCraftAction(
+      makeBaseBridge(() => null),
+      {
+        async connect() {},
+        async callActionTool<T>(name: string): Promise<T> {
+          if (name === "collect_output") collectCalls2++;
+          throw new BridgeError("capability_unavailable", 'Action tool "start_job" refused: missing_input (Bloom)');
+        },
+      },
+      { target: "Bloom", runs: 23, confirm: true },
+      { pollIntervalMs: 1, maxPollsPerStep: 5, jobAppearMaxPolls: 3, sleep: async () => {} },
+    )) as { mode: string; executed: boolean; start_job_failed: boolean; abort_reason: string };
+    assert.equal(res2.mode, "aborted");
+    assert.equal(res2.executed, false);
+    assert.equal(res2.start_job_failed, true);
+    assert.match(res2.abort_reason, /missing_input/i);
+    assert.equal(collectCalls2, 0);
+
+    // Case 3: start_job returns without job_id AND list_industry stays job: null -> never calls collect_output!
+    let collectCalls3 = 0;
+    const res3 = (await runCraftAction(
+      makeBaseBridge(() => null),
+      {
+        async connect() {},
+        async callActionTool<T>(name: string): Promise<T> {
+          if (name === "collect_output") collectCalls3++;
+          return { runs: 23, seconds: 23, note: "queued silently" } as T;
+        },
+      },
+      { target: "Bloom", runs: 23, confirm: true },
+      { pollIntervalMs: 1, maxPollsPerStep: 8, jobAppearMaxPolls: 3, sleep: async () => {} },
+    )) as { mode: string; executed: boolean; start_job_failed: boolean; abort_reason: string };
+    assert.equal(res3.mode, "aborted");
+    assert.equal(res3.executed, false);
+    assert.equal(res3.start_job_failed, true);
+    assert.match(res3.abort_reason, /no active job appeared in list_industry/i);
+    assert.match(res3.abort_reason, /refusing to call collect_output/i);
+    assert.equal(collectCalls3, 0);
+
+    // Case 4: Job appears active (running), then vanishes (null) before ready -> never calls collect_output!
+    let collectCalls4 = 0;
+    const res4 = (await runCraftAction(
+      makeBaseBridge((poll) => (poll === 1 ? { job_id: "j-vanish", state: "running", seconds_left: 20 } : null)),
+      {
+        async connect() {},
+        async callActionTool<T>(name: string): Promise<T> {
+          if (name === "collect_output") collectCalls4++;
+          return { runs: 23, seconds: 23 } as T;
+        },
+      },
+      { target: "Bloom", runs: 23, confirm: true },
+      { pollIntervalMs: 1, maxPollsPerStep: 8, jobAppearMaxPolls: 3, sleep: async () => {} },
+    )) as { mode: string; executed: boolean; abort_reason: string };
+    assert.equal(res4.mode, "aborted");
+    assert.equal(res4.executed, true);
+    assert.match(res4.abort_reason, /disappeared from list_industry before reaching ready/i);
+    assert.equal(collectCalls4, 0);
+
+    // Case 5: Real ActionDownstreamClient detects non-isError JSON `{ game_error: "not_started" }` refusal.
+    const actServer = new McpServer({ name: "mock-start-job-err", version: "1.0.0" });
+    actServer.registerTool(
+      "start_job",
+      {
+        inputSchema: {
+          module_id: z.union([z.number(), z.string()]),
+          recipe_id: z.union([z.number(), z.string()]),
+          runs: z.number().optional(),
+          item_ids: z.array(z.union([z.number(), z.string()])).optional(),
+        },
+      },
+      async () => ({
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify({ game_error: "not_started", message: "nothing was taken" }),
+          },
+        ],
+      }),
+    );
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await actServer.connect(serverTransport);
+    const actClient = new ActionDownstreamClient({ transport: clientTransport });
+    try {
+      await actClient.connect();
+      await assert.rejects(
+        () =>
+          actClient.callActionTool("start_job", {
+            module_id: 1000000766095,
+            recipe_id: 22,
+            runs: 23,
+            item_ids: ["bloom-live"],
+          }),
+        (err: unknown) =>
+          err instanceof BridgeError &&
+          err.code === "capability_unavailable" &&
+          /not_started|nothing was taken/i.test(err.message),
+      );
+    } finally {
+      await actClient.close();
+      await actServer.close();
+    }
+  });
+
+  it("multi-run refine sequence (live Bloom max_runs: 25 with 30 runs): executes 25 + 5 sequential multi-run batches with active-job confirmation and safety polling between", async () => {
+    const plan30 = await buildCraftPlan(liveBloomCatalog, "Bloom", 30);
+    assert.equal(plan30.runs, 30);
+    assert.equal(plan30.steps[0].max_runs_per_job, 25);
+
+    let remainingBloom = 35;
+    let activeJob: Record<string, unknown> | null = null;
+    let jobPollStage = 0;
+    const timeline: string[] = [];
+
+    const readBridge: Bridge = {
+      async connect() {},
+      async capabilities() {
+        return [];
+      },
+      async request<T>(method: string): Promise<T> {
+        if (method === "plan_craft") return plan30 as T;
+        throw new BridgeError("capability_unavailable", method);
+      },
+      async callAllowlistedDownstream<T>(toolName: string): Promise<T> {
+        if (toolName === "get_vitals") {
+          return { hull_hp: 2000, hull_damage: 0, fuel: 1500, fuel_capacity: 2000, fuel_minutes_left: 400 } as T;
+        }
+        if (toolName === "get_temperature") {
+          return { internal: 310, external: 280, overheat_at: 500, state: "nominal" } as T;
+        }
+        if (toolName === "list_targets") {
+          return { attacking_me: [], targeted_by: [] } as T;
+        }
+        if (toolName === "list_cargo") {
+          return {
+            items: [
+              { item_id: "bloom-fuel", type_id: 97947, type_name: "Bloom", quantity: 100, unit: "units", is_fuel: true },
+              { item_id: "bloom-live", type_id: 97947, type_name: "Bloom", quantity: remainingBloom, unit: "units", is_fuel: false },
+            ],
+          } as T;
+        }
+        if (toolName === "list_industry") {
+          if (activeJob) {
+            jobPollStage++;
+            if (jobPollStage === 1) {
+              return { modules: [{ module_id: 1000000766095, name: "Emergency Processor", online: true, job: null }] } as T;
+            }
+            if (jobPollStage === 2) {
+              return { modules: [{ module_id: 1000000766095, name: "Emergency Processor", online: true, job: activeJob }] } as T;
+            }
+            activeJob = { ...activeJob, state: "ready", runs_done: activeJob.runs, seconds_left: 0 };
+            return { modules: [{ module_id: 1000000766095, name: "Emergency Processor", online: true, job: activeJob }] } as T;
+          }
+          return { modules: [{ module_id: 1000000766095, name: "Emergency Processor", online: true, job: null }] } as T;
+        }
+        throw new BridgeError("capability_unavailable", toolName);
+      },
+    };
+
+    const actionCaller = {
+      async connect() {},
+      async callActionTool<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {
+        if (name === "start_job") {
+          const r = Number(args.runs ?? 1);
+          timeline.push(`start_job:${r}`);
+          assert.deepEqual(args.item_ids, ["bloom-live"], "must exclude fuel Bloom stack");
+          remainingBloom -= r;
+          jobPollStage = 0;
+          activeJob = { recipe: "Bloom", state: "running", runs: r, runs_done: 0, seconds_left: r };
+          return { runs: r, max_runs: 25, seconds: r, outputs: [] } as T;
+        }
+        if (name === "collect_output") {
+          assert.ok(activeJob && activeJob.state === "ready", "collect_output must only run when active job is ready");
+          timeline.push(`collect_output:${String(activeJob.runs)}`);
+          activeJob = null;
+          return { collected: true } as T;
+        }
+        throw new BridgeError("capability_unavailable", name);
+      },
+    };
+
+    const res = (await runCraftAction(
+      readBridge,
+      actionCaller,
+      { target: "Bloom", runs: 30, confirm: true },
+      { pollIntervalMs: 1, maxPollsPerStep: 10, jobAppearMaxPolls: 5, sleep: async () => {} },
+    )) as {
+      mode: string;
+      executed: boolean;
+      runs: number;
+      runs_completed: number;
+      completed_steps: Array<{ runs: number; jobs_executed: number; execution_mode: string }>;
+      progress: Array<{ job_index: number; runs_in_job: number; runs_completed: number; runs_total: number }>;
+    };
+
+    assert.equal(res.mode, "executed");
+    assert.equal(res.executed, true);
+    assert.equal(res.runs, 30);
+    assert.equal(res.runs_completed, 30);
+    assert.equal(remainingBloom, 5);
+    assert.deepEqual(timeline, [
+      "start_job:25",
+      "collect_output:25",
+      "start_job:5",
+      "collect_output:5",
+    ]);
+    assert.equal(res.completed_steps[0].execution_mode, "sequential");
+    assert.equal(res.completed_steps[0].jobs_executed, 2);
+    assert.deepEqual(
+      res.progress.map((p) => ({
+        job: p.job_index,
+        batch: p.runs_in_job,
+        done: p.runs_completed,
+        total: p.runs_total,
+      })),
+      [
+        { job: 1, batch: 25, done: 25, total: 30 },
+        { job: 2, batch: 5, done: 30, total: 30 },
+      ],
+    );
+  });
+});

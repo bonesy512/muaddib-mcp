@@ -168,6 +168,7 @@ export interface CraftStepInput {
   name: string;
   type_id: number | null;
   qualifying_types?: PlannerQualifyingType[];
+  per_run?: number;
   per_run_m3?: number;
   required: number | null;
   from_cargo: number;
@@ -193,6 +194,7 @@ export interface CraftStep {
   recipe: string;
   kind: string;
   runs: number;
+  max_runs_per_job?: number | null;
   time_seconds: number | null;
   yield_source: "preview" | "estimate";
   estimate_note?: string;
@@ -221,6 +223,8 @@ export interface CraftPlan {
   found: boolean;
   target: string;
   quantity: number;
+  runs: number;
+  total_runs: number;
   selected_recipe?: {
     recipe_id: number | string;
     recipe: string;
@@ -233,6 +237,15 @@ export interface CraftPlan {
   total_time_seconds: number;
   blockers: PlanBlocker[];
   closest_matches?: string[];
+}
+
+export interface BuildCraftPlanOptions {
+  /**
+   * Explicit run count for the root target recipe (e.g. `runs: 23` for
+   * "process 23 Bloom"). When provided, scales the root recipe to exactly
+   * `runs` runs without dividing by output-per-run.
+   */
+  runs?: number;
 }
 
 interface IndexedRecipe {
@@ -499,17 +512,78 @@ function getOutputPerRunForTarget(
   return 1;
 }
 
+function computeStepRuns(
+  recipe: PlannerRecipe,
+  neededQty: number,
+  targetTypeId: number | null,
+  targetName: string | null,
+  explicitRuns?: number | null,
+): number {
+  if (
+    typeof explicitRuns === "number" &&
+    Number.isFinite(explicitRuns) &&
+    explicitRuns >= 1
+  ) {
+    return Math.floor(explicitRuns);
+  }
+  const targetLower = targetName ? targetName.trim().toLowerCase() : null;
+  const outputs = Array.isArray(recipe.outputs_per_run)
+    ? recipe.outputs_per_run
+    : [];
+  const inputs = Array.isArray(recipe.inputs_per_run)
+    ? recipe.inputs_per_run
+    : [];
+
+  // For refine/process recipes where the user asked to process N of an input
+  // or recipe by name (e.g. "process 23 Bloom") rather than requesting N units
+  // of a distinct multi-unit output, treat quantity as exact run count.
+  if (targetTypeId === null && targetLower && (recipe.kind ?? "").toLowerCase() === "refine") {
+    const exactOutputMatch = outputs.some(
+      (o) => (o.name ?? "").trim().toLowerCase() === targetLower,
+    );
+    const inputMatch = inputs.some((inp) => {
+      const n = (inp.name ?? "").trim().toLowerCase();
+      if (n === targetLower || (n && n.includes(targetLower))) return true;
+      return (
+        Array.isArray(inp.qualifying_types) &&
+        inp.qualifying_types.some(
+          (qt) => (qt.type_name ?? "").trim().toLowerCase() === targetLower,
+        )
+      );
+    });
+    const recipeNameMatches = (recipe.name ?? "").trim().toLowerCase().includes(targetLower);
+    if (!exactOutputMatch && (inputMatch || recipeNameMatches)) {
+      return Math.max(1, Math.floor(neededQty));
+    }
+  }
+
+  const perRunOut = getOutputPerRunForTarget(recipe, targetTypeId, targetName);
+  return Math.max(1, Math.ceil(neededQty / perRunOut));
+}
+
+function isTooManyRunsError(e: unknown): boolean {
+  const msg = e instanceof Error ? e.message : typeof e === "string" ? e : "";
+  return /\btoo_many_runs\b|\bmax_runs\b|multi[- ]?run.*not\s+supported/i.test(msg);
+}
+
 export async function buildCraftPlan(
   catalog: PlannerCatalog,
   rawTarget: string,
   rawQuantity = 1,
   previewFn?: PlannerPreviewFn,
+  planOptions?: BuildCraftPlanOptions,
 ): Promise<CraftPlan> {
   const target = rawTarget.trim();
+  const explicitRuns =
+    typeof planOptions?.runs === "number" &&
+    Number.isFinite(planOptions.runs) &&
+    planOptions.runs >= 1
+      ? Math.floor(planOptions.runs)
+      : null;
   const quantity =
     typeof rawQuantity === "number" && Number.isFinite(rawQuantity) && rawQuantity >= 1
       ? Math.floor(rawQuantity)
-      : 1;
+      : explicitRuns ?? 1;
 
   const pool = buildNonFuelPool(catalog.cargo);
 
@@ -543,7 +617,8 @@ export async function buildCraftPlan(
     }
   }
 
-  // Resolve matching target recipes: exact output/recipe name first, then substring.
+  // Resolve matching target recipes: exact output/recipe name first, then substring,
+  // then refine recipes whose input matches the target (e.g. "process 23 Bloom").
   const targetLower = target.toLowerCase();
   const exactMatches = targetLower
     ? allEntries.filter(({ recipe }) => {
@@ -557,7 +632,7 @@ export async function buildCraftPlan(
       })
     : [];
 
-  const targetMatches =
+  const substringMatches =
     exactMatches.length > 0
       ? exactMatches
       : targetLower
@@ -574,6 +649,28 @@ export async function buildCraftPlan(
           })
         : [];
 
+  const targetMatches =
+    substringMatches.length > 0
+      ? substringMatches
+      : targetLower
+        ? allEntries.filter(({ recipe }) => {
+            if ((recipe.kind ?? "").toLowerCase() !== "refine") return false;
+            const inputs = Array.isArray(recipe.inputs_per_run)
+              ? recipe.inputs_per_run
+              : [];
+            return inputs.some((inp) => {
+              const n = (inp.name ?? "").trim().toLowerCase();
+              if (n === targetLower || (n && n.includes(targetLower))) return true;
+              return (
+                Array.isArray(inp.qualifying_types) &&
+                inp.qualifying_types.some((qt) =>
+                  (qt.type_name ?? "").trim().toLowerCase().includes(targetLower),
+                )
+              );
+            });
+          })
+        : [];
+
   if (targetMatches.length === 0) {
     const ranked = [...candidateNames]
       .map((name) => ({ name, score: similarityScore(target, name) }))
@@ -587,6 +684,8 @@ export async function buildCraftPlan(
       found: false,
       target,
       quantity,
+      runs: explicitRuns ?? 0,
+      total_runs: 0,
       alternatives: [],
       steps: [],
       shopping_list: [],
@@ -607,14 +706,16 @@ export async function buildCraftPlan(
     neededQty: number,
     targetTypeId: number | null,
     targetName: string | null,
+    forcedRuns?: number | null,
   ) => {
     const scored = candidates.map((entry) => {
-      const perRunOut = getOutputPerRunForTarget(
+      const runs = computeStepRuns(
         entry.recipe,
+        neededQty,
         targetTypeId,
         targetName,
+        forcedRuns,
       );
-      const runs = Math.max(1, Math.ceil(neededQty / perRunOut));
       const missingCount = countMissingInputsSnapshot(entry.recipe, runs, pool);
       return { entry, missingCount, runs };
     });
@@ -635,7 +736,13 @@ export async function buildCraftPlan(
     return scored;
   };
 
-  const rankedTargets = pickBestRecipe(targetMatches, quantity, null, target);
+  const rankedTargets = pickBestRecipe(
+    targetMatches,
+    quantity,
+    null,
+    target,
+    explicitRuns,
+  );
   const selected = rankedTargets[0].entry;
   const alternatives: AlternativeRecipe[] = rankedTargets.slice(1).map((s) => ({
     recipe_id: s.entry.recipe.recipe_id,
@@ -719,10 +826,16 @@ export async function buildCraftPlan(
     targetName: string | null,
     depth: number,
     ancestors: ReadonlySet<string>,
+    forcedRuns?: number | null,
   ): Promise<void> => {
     const { facility, recipe } = entry;
-    const perRunOut = getOutputPerRunForTarget(recipe, targetTypeId, targetName);
-    const runs = Math.max(1, Math.ceil(neededQty / perRunOut));
+    const runs = computeStepRuns(
+      recipe,
+      neededQty,
+      targetTypeId,
+      targetName,
+      forcedRuns,
+    );
 
     const nextAncestors = new Set(ancestors);
     nextAncestors.add(`recipe:${recipe.recipe_id}`);
@@ -1108,6 +1221,7 @@ export async function buildCraftPlan(
           name: inputName,
           type_id: inputTypeId,
           ...(qualifyingTypes ? { qualifying_types: qualifyingTypes } : {}),
+          per_run: perRun,
           required: requiredTotal,
           from_cargo: fromCargo,
           produced: 0,
@@ -1138,6 +1252,7 @@ export async function buildCraftPlan(
           name: inputName,
           type_id: inputTypeId,
           ...(qualifyingTypes ? { qualifying_types: qualifyingTypes } : {}),
+          per_run: perRun,
           required: requiredTotal,
           from_cargo: fromCargo,
           produced: 0,
@@ -1237,6 +1352,7 @@ export async function buildCraftPlan(
         name: inputName,
         type_id: inputTypeId,
         ...(qualifyingTypes ? { qualifying_types: qualifyingTypes } : {}),
+        per_run: perRun,
         required: requiredTotal,
         from_cargo: fromCargo,
         produced: shortfall,
@@ -1246,18 +1362,26 @@ export async function buildCraftPlan(
     }
 
     // Attempt preview_recipe ONLY when facility is online and all inputs are currently in non-fuel cargo.
+    // If preview_recipe rejects multi-run (`too_many_runs`), fall back to a 1-run preview and scale cleanly.
     let preview: PlannerPreviewResult | null = null;
     let previewNote: string | undefined;
+    let previewRejectedMultiRun = false;
     if (previewFn && facility.online && allInputsFromCargo && matchedItemIds.size > 0) {
+      const requestedPreviewRuns =
+        typeof recipe.max_runs === "number" &&
+        Number.isFinite(recipe.max_runs) &&
+        recipe.max_runs >= 1 &&
+        recipe.max_runs < runs
+          ? Math.floor(recipe.max_runs)
+          : runs;
       try {
         preview = await previewFn({
           module_id: facility.module_id,
           recipe_id: recipe.recipe_id,
           item_ids: [...matchedItemIds],
-          runs,
+          runs: requestedPreviewRuns,
         });
       } catch (e) {
-        // Terminal/connection errors are rethrown by caller; refusal falls back to estimate.
         if (
           typeof e === "object" &&
           e !== null &&
@@ -1268,11 +1392,68 @@ export async function buildCraftPlan(
         ) {
           throw e;
         }
-        previewNote = e instanceof Error ? e.message : String(e);
+        if (requestedPreviewRuns > 1 && isTooManyRunsError(e)) {
+          previewRejectedMultiRun = true;
+          try {
+            preview = await previewFn({
+              module_id: facility.module_id,
+              recipe_id: recipe.recipe_id,
+              item_ids: [...matchedItemIds],
+              runs: 1,
+            });
+          } catch (singleErr) {
+            if (
+              typeof singleErr === "object" &&
+              singleErr !== null &&
+              "code" in singleErr &&
+              ["api_disabled", "permission_denied", "not_connected"].includes(
+                String((singleErr as { code: unknown }).code),
+              )
+            ) {
+              throw singleErr;
+            }
+            previewNote =
+              singleErr instanceof Error ? singleErr.message : String(singleErr);
+          }
+        } else {
+          previewNote = e instanceof Error ? e.message : String(e);
+        }
       }
     }
 
-    const yieldSource: "preview" | "estimate" = preview ? "preview" : "estimate";
+    const previewRuns =
+      typeof preview?.runs === "number" &&
+      Number.isFinite(preview.runs) &&
+      preview.runs >= 1
+        ? Math.floor(preview.runs)
+        : null;
+    const previewMaxRuns =
+      typeof preview?.max_runs === "number" &&
+      Number.isFinite(preview.max_runs) &&
+      preview.max_runs >= 1
+        ? Math.floor(preview.max_runs)
+        : null;
+    const recipeMaxRuns =
+      typeof recipe.max_runs === "number" &&
+      Number.isFinite(recipe.max_runs) &&
+      recipe.max_runs >= 1
+        ? Math.floor(recipe.max_runs)
+        : null;
+    const maxRunsPerJob =
+      previewMaxRuns ??
+      recipeMaxRuns ??
+      (previewRejectedMultiRun ? 1 : null);
+
+    // If preview covered fewer runs than requested (e.g. facility caps per-job runs at 1 or max_runs),
+    // scale outputs & duration proportionally to all `runs` and mark honestly as estimate.
+    const previewScale =
+      preview && previewRuns !== null && previewRuns < runs
+        ? runs / previewRuns
+        : 1;
+    const scaledFromPartialPreview = preview !== null && previewScale !== 1;
+    const yieldSource: "preview" | "estimate" =
+      preview && !scaledFromPartialPreview ? "preview" : "estimate";
+
     const stepOutputs: CraftStepOutput[] = preview?.outputs
       ? preview.outputs.map((o) => ({
           name:
@@ -1280,9 +1461,9 @@ export async function buildCraftPlan(
             o.name ??
             (o.type_id != null ? `type:${o.type_id}` : "unknown"),
           type_id: typeof o.type_id === "number" ? o.type_id : null,
-          quantity: round3(o.quantity ?? 0),
+          quantity: round3((o.quantity ?? 0) * previewScale),
           unit: o.unit ?? "units",
-          yield_source: "preview",
+          yield_source: yieldSource,
         }))
       : (recipe.outputs_per_run ?? []).map((o) => ({
           name:
@@ -1296,18 +1477,20 @@ export async function buildCraftPlan(
 
     const timeSeconds =
       typeof preview?.seconds === "number"
-        ? round1(preview.seconds)
+        ? round1(preview.seconds * previewScale)
         : typeof recipe.run_seconds === "number"
           ? round1(recipe.run_seconds * runs)
           : null;
 
     const estimateNote =
       yieldSource === "estimate"
-        ? previewNote
-          ? `Estimated from nominal per-run output (preview unavailable: ${previewNote}).`
-          : !facility.online
-            ? "Estimated from nominal per-run output (facility is offline)."
-            : "Estimated from nominal per-run output (inputs not all in hold yet; actual Digital Chemistry yield requires preview_recipe)."
+        ? scaledFromPartialPreview
+          ? `Scaled from ${previewRuns}-run preview_recipe output to ${runs} total run(s) (facility per-job cap: ${maxRunsPerJob ?? previewRuns}).`
+          : previewNote
+            ? `Estimated from nominal per-run output (preview unavailable: ${previewNote}).`
+            : !facility.online
+              ? "Estimated from nominal per-run output (facility is offline)."
+              : "Estimated from nominal per-run output (inputs not all in hold yet; actual Digital Chemistry yield requires preview_recipe)."
         : undefined;
 
     steps.push({
@@ -1318,6 +1501,7 @@ export async function buildCraftPlan(
       recipe: recipe.name,
       kind: recipe.kind ?? "print",
       runs,
+      ...(maxRunsPerJob !== null ? { max_runs_per_job: maxRunsPerJob } : {}),
       time_seconds: timeSeconds,
       yield_source: yieldSource,
       ...(estimateNote ? { estimate_note: estimateNote } : {}),
@@ -1326,11 +1510,21 @@ export async function buildCraftPlan(
     });
   };
 
-  await expandRecipe(selected, quantity, null, target, 0, new Set<string>());
+  await expandRecipe(
+    selected,
+    quantity,
+    null,
+    target,
+    0,
+    new Set<string>(),
+    explicitRuns,
+  );
 
   const totalTimeSeconds = round1(
     steps.reduce((acc, s) => acc + (s.time_seconds ?? 0), 0),
   );
+  const rootRuns = steps.length > 0 ? steps[steps.length - 1].runs : 0;
+  const totalRuns = steps.reduce((acc, s) => acc + s.runs, 0);
 
   const shoppingList = [...shoppingMap.values()].sort((a, b) =>
     a.name.localeCompare(b.name),
@@ -1340,6 +1534,8 @@ export async function buildCraftPlan(
     found: true,
     target,
     quantity,
+    runs: rootRuns,
+    total_runs: totalRuns,
     selected_recipe: {
       recipe_id: selected.recipe.recipe_id,
       recipe: selected.recipe.name,

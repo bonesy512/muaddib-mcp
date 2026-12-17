@@ -422,14 +422,60 @@ export class ActionDownstreamClient implements ActionCaller {
     }
 
     if (text !== null) {
+      let parsed: unknown;
       try {
-        return JSON.parse(text) as T;
+        parsed = JSON.parse(text);
       } catch {
         throw new BridgeError(
           "capability_unavailable",
           `Action tool "${name}" returned non-JSON output.`,
         );
       }
+
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const rec = parsed as Record<string, unknown>;
+        const hasExplicitError =
+          Boolean(rec.error) ||
+          Boolean(rec.game_error) ||
+          rec.started === false ||
+          rec.ok === false;
+        const refusalReasons = new Set([
+          "not_started",
+          "no_run",
+          "too_many_runs",
+          "missing_input",
+          "not_an_input",
+          "busy",
+          "offline",
+          "no_ship",
+          "unknown_module",
+          "unknown_recipe",
+          "nothing_made",
+          "no_job",
+          "not_finished",
+          "refused",
+        ]);
+        const hasRefusalReason =
+          typeof rec.reason === "string" &&
+          refusalReasons.has(rec.reason.toLowerCase()) &&
+          rec.started !== true &&
+          !(typeof rec.runs === "number" && rec.runs > 0);
+        if (hasExplicitError || hasRefusalReason) {
+          const mapped = mapDownstreamError(rec, `Action tool "${name}" refused`);
+          if (isMutating && isPipeClosedError(rec)) {
+            await this.resetForPipeReconnect();
+            throw new BridgeError(
+              "not_connected",
+              `Downstream pipe closed after "${name}" was dispatched — outcome is unknown; refusing to retry to prevent double-execution. (${mapped.message})`,
+              { dispatched: true, outcomeUnknown: true },
+            );
+          }
+          this.maybeLatch(mapped);
+          throw mapped;
+        }
+      }
+
+      return parsed as T;
     }
 
     if ("structuredContent" in result && result.structuredContent !== undefined) {
