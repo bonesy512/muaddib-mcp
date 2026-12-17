@@ -1,6 +1,6 @@
 # Tool Reference
 
-Muad'Dib (`muaddib-mcp`) exposes **14 strictly read-only MCP tools** (six v1 tools, `get_status`, `plan_craft`, `plan_session`, `safe_to_log_off`, `advise`, `compare_materials`, `plan_route`, and `get_briefing`), **4 MCP prompts**, and **3 read-only MCP resources**. Every tool is registered in [src/tools.ts](../src/tools.ts) with:
+Muad'Dib (`muaddib-mcp`) exposes **15 strictly read-only MCP tools** (six v1 tools, `get_status`, `plan_craft`, `plan_session`, `safe_to_log_off`, `advise`, `compare_materials`, `plan_route`, `get_briefing`, and `track_goals`), **4 MCP prompts**, and **3 read-only MCP resources**. Every tool is registered in [src/tools.ts](../src/tools.ts) with:
 
 - `readOnlyHint: true`
 - `destructiveHint: false`
@@ -9,7 +9,7 @@ Muad'Dib (`muaddib-mcp`) exposes **14 strictly read-only MCP tools** (six v1 too
 
 Successful calls return both a pretty-printed JSON text block in `content[0].text` and the parsed object in `structuredContent`. All example responses below were captured verbatim from `node dist/index.js --mock`.
 
-> **Opt-in V2 Action Tools (`MUADDIB_ACTIONS=1`, default OFF):** When `MUADDIB_ACTIONS=1` is explicitly set, three additional confirmation-gated tools (`craft`, `raise_shield`, and preview-only `mine`) are registered over a separate `muaddib-actions` pairing. All 14 read-only tools and schemas below remain unchanged. See [V2-ACTIONS.md](./V2-ACTIONS.md) for v2 schemas, safety stops, and threat model.
+> **Opt-in V2 Action Tools (`MUADDIB_ACTIONS=1`, default OFF):** When `MUADDIB_ACTIONS=1` is explicitly set, three additional confirmation-gated tools (`craft`, `raise_shield`, and preview-only `mine`) are registered over a separate `muaddib-actions` pairing. All 15 read-only tools and schemas below remain unchanged. See [V2-ACTIONS.md](./V2-ACTIONS.md) for v2 schemas, safety stops, and threat model.
 
 ## Shared Error Contract
 
@@ -1178,6 +1178,8 @@ One-call daily briefing ([src/briefing.ts](../src/briefing.ts)) composing `advis
 - `objectives_summary`: `{ active_count, next_steps: [{ objective, next_step, progress }] }` (up to 3)
 - `near_miss_crafting`: `[{ name, facility, missing_count, missing_inputs }]` (up to 3, fuel excluded)
 - `journal_patterns`: `{ enabled, recurring_alerts: [{ code, count, latest_timestamp }] }`
+- `history_7d`: `{ enabled, window_days (7), sessions_count, watch_sessions_count, server_sessions_count, total_watch_time_seconds, total_watch_time_minutes, watch_time_source ("recorded" | "estimate"), recurring_alerts: [{ code, count, first_half_count, second_half_count, trend ("increasing" | "decreasing" | "stable"), trend_source ("estimate"), latest_timestamp }], goals_from_plan_session: [{ goal, mentions, first_seen, last_seen, matched_objectives, completion_signal ("completed" | "in_progress" | "unmatched"), signal_source ("estimate"), signal_detail }], estimate_note }`
+- `anomalies`: `{ status ("quiet" | "active" | "clear"), session_count, min_sessions_required (3), message, anomalies: [{ code ("alert_frequency_spike" | "fuel_burn_rate_change" | "heat_event_clustering"), severity, summary, source ("estimate"), data }] }` (explicitly quiet under 3 recorded sessions)
 - `talking_points`: `string[]` (3–5 crisp plain-English sentences for 30-second narration)
 
 **Example Call:**
@@ -1252,6 +1254,56 @@ One-call daily briefing ([src/briefing.ts](../src/briefing.ts)) composing `advis
 
 ---
 
+## 15. `track_goals`
+
+Read-only local goal tracker ([src/goals.ts](../src/goals.ts)) over the opt-in local journal (`MUADDIB_JOURNAL=1`, default off). When called with `goal`, records explicit goal intent to `~/.muaddib/journal.jsonl` only if `MUADDIB_JOURNAL=1`—otherwise returns `status: "not_recorded"` with a plain-English explanation and creates no files. When called without `goal`, aggregates tracked goals from `goal_track` and `plan_session` journal entries (`first_seen`, `last_seen`, `days_active`, `mentions`, `sources`) joined with live `get_objectives` (`related_objective` or `null`, never fabricating progress).
+
+**Composes downstream (`observe`):** `list_objectives`.
+
+**Input Schema:**
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "goal": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false
+}
+```
+
+**Output Shape:**
+
+- **Record mode (`goal` provided):** `{ mode: "record", goal, recorded (boolean), status ("recorded" | "not_recorded"), timestamp?, reason?, how_to_enable?, related_objective ({ title, done, steps_done, steps_total, next_step } | null), progress_note }`
+- **List mode (`goal` omitted):** `{ mode: "list", journal_enabled, total_goals, goals: [{ goal, first_seen, last_seen, days_active, mentions, sources, related_objective, progress_note }], note }`
+
+**Example Call:**
+
+```json
+{
+  "name": "track_goals",
+  "arguments": {}
+}
+```
+
+**Example Response (`--mock`, default journal off):**
+
+```json
+{
+  "mode": "list",
+  "journal_enabled": false,
+  "total_goals": 0,
+  "goals": [],
+  "note": "Local journal is disabled (MUADDIB_JOURNAL is not '1') and no prior goals exist on disk. Set MUADDIB_JOURNAL=1 to record and track goals locally."
+}
+```
+
+**Common Errors:** Never fails solely due to missing journal file; live objective lookup falls back gracefully to `related_objective: null` without fabricating progress.
+
+---
+
 ## MCP Prompts (v0.4)
 
 Registered in [src/prompts.ts](../src/prompts.ts) via `server.registerPrompt(...)`. Each prompt returns a single templated `user` message telling the AI which Muad'Dib read-only tools to invoke and enforcing our response discipline: active alerts and blockers first, never invent yields or telemetry, fuel (`is_fuel: true`) is never an ingredient, and strictly read-only behavior.
@@ -1272,5 +1324,5 @@ Registered in [src/resources.ts](../src/resources.ts) via `server.registerResour
 | URI | Downstream Calls | Contents |
 | --- | --- | --- |
 | `muaddib://status` | Allowlisted `get_status` read tools | Live sanitized `get_status` JSON briefing (in-code alerts, ship summary, top objectives, near-miss schemas). On bridge failure, returns `{ "error": { "code", "message", "retryable": false } }`. |
-| `muaddib://tools` | None (static metadata) | Full catalog of all 14 read-only tools, 4 prompts, 3 resources, and the 19-tool `DOWNSTREAM_ALLOWLIST`. |
+| `muaddib://tools` | None (static metadata) | Full catalog of all 15 read-only tools, 4 prompts, 3 resources, and the 19-tool `DOWNSTREAM_ALLOWLIST`. |
 | `muaddib://safety` | None (static metadata) | Summary of Muad'Dib's local-only, observe-only trust model, blocked command categories, sanitization rules, fuel/yield guarantees, and opt-in local journal policy (`MUADDIB_JOURNAL=1`, default off, `~/.muaddib/journal.jsonl`). |

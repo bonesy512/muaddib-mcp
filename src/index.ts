@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import crypto from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
@@ -13,6 +14,8 @@ import {
   formatJournalOffGuide,
   formatJournalTail,
   parseJournalArgs,
+  recordSessionEnd,
+  recordSessionStart,
 } from "./journal.js";
 import { loadAndRegisterPlugins } from "./plugin.js";
 import { registerPrompts } from "./prompts.js";
@@ -83,12 +86,28 @@ async function runServer() {
     console.error(`[muaddib] bridge not connected: ${(e as Error).message}`);
   }
   const transport = new StdioServerTransport();
+  const modeLabel: "live" | "mock" = useMock ? "mock" : "live";
+  const serverSessionId = `server-${crypto.randomUUID().slice(0, 8)}`;
+  const serverStartedMs = Date.now();
+  let sessionClosed = false;
+  const finishServerSession = (reason: string) => {
+    if (sessionClosed) return;
+    sessionClosed = true;
+    const durSec = Math.max(0, Math.round((Date.now() - serverStartedMs) / 1000));
+    recordSessionEnd("server", modeLabel, serverSessionId, durSec, { reason });
+  };
+
   transport.onclose = () => {
+    finishServerSession("transport_closed");
     void bridge.close?.();
     void actionCaller?.close?.();
   };
+  process.once("SIGINT", () => finishServerSession("sigint"));
+  process.once("SIGTERM", () => finishServerSession("sigterm"));
+
   await server.connect(transport);
-  console.error(`[muaddib] ready (${useMock ? "mock" : "live"} bridge)`);
+  recordSessionStart("server", modeLabel, serverSessionId);
+  console.error(`[muaddib] ready (${modeLabel} bridge)`);
 }
 
 async function main() {

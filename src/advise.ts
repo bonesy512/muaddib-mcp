@@ -1,10 +1,14 @@
 import type { Bridge } from "./bridge.js";
 import { stripForbiddenFields } from "./bridge.js";
 import {
+  type AnomalyDetectionReport,
+  detectJournalAnomalies,
+} from "./history.js";
+import {
   type JournalEntry,
   type JournalOptions,
   isJournalEnabled,
-  readJournalTail,
+  readJournalEntries,
 } from "./journal.js";
 import {
   DEFAULT_OFFLINE_HOURS,
@@ -20,7 +24,6 @@ import {
 import { FUEL_CRITICAL_MINUTES } from "./watch.js";
 
 export const RECURRING_ALERT_MIN_COUNT = 2;
-const JOURNAL_PATTERN_LOOKBACK = 100;
 
 export type AdviceSeverity = "critical" | "warning" | "opportunity" | "info";
 
@@ -36,6 +39,7 @@ export interface AdviceResult {
   goal?: string;
   actions: AdviceAction[];
   summary: string;
+  anomalies?: AnomalyDetectionReport;
 }
 
 export interface AdviceObjectivesInput {
@@ -52,6 +56,7 @@ export interface AdviceObjectivesInput {
 export interface ComposeAdviceOptions {
   journal?: JournalOptions;
   offlineHours?: number;
+  now?: () => Date;
 }
 
 interface CandidateAction {
@@ -139,9 +144,20 @@ export function evaluateAdvice(input: {
   objectives: AdviceObjectivesInput;
   sessionPlan?: SessionPlan | null;
   journalEntries?: JournalEntry[];
+  journalEnabled?: boolean;
+  now?: Date;
   goal?: string;
 }): AdviceResult {
-  const { status, logoff, objectives, sessionPlan, journalEntries, goal } = input;
+  const {
+    status,
+    logoff,
+    objectives,
+    sessionPlan,
+    journalEntries,
+    journalEnabled,
+    now,
+    goal,
+  } = input;
   const candidates: CandidateAction[] = [];
 
   // Track which critical conditions already fired so we do not duplicate them as warnings.
@@ -325,6 +341,33 @@ export function evaluateAdvice(input: {
     }
   }
 
+  // --- Tier 2c: Statistical anomaly detection over journal history (quiet if < 3 sessions) ---
+  const hasJournalContext =
+    journalEnabled === true ||
+    (Array.isArray(journalEntries) && journalEntries.length > 0);
+  const anomalyReport = hasJournalContext
+    ? detectJournalAnomalies(journalEntries ?? [], {
+        now,
+        currentFuelBurnPerMin: status.ship.fuel.burn_rate_per_min,
+      })
+    : detectJournalAnomalies([], { now });
+
+  for (let i = 0; i < anomalyReport.anomalies.length; i++) {
+    const anomaly = anomalyReport.anomalies[i];
+    candidates.push({
+      priority: 35 + i,
+      severity: anomaly.severity === "critical" ? "warning" : "warning",
+      action:
+        anomaly.code === "fuel_burn_rate_change"
+          ? "Investigate fuel burn rate outlier: verify active modules, engine load, or thermal stress."
+          : anomaly.code === "heat_event_clustering"
+            ? "Investigate clustered overheat events: review star proximity and sustained thermal load."
+            : "Investigate alert frequency spike relative to your 7-day journal baseline.",
+      why: anomaly.summary,
+      tool_hint: "get_briefing",
+    });
+  }
+
   // --- Tier 3: Opportunities (near-miss schemas missing 1-2 inputs + matched goal craft steps) ---
   if (sessionPlan) {
     if (sessionPlan.matched && sessionPlan.ordered_next_steps.length > 0) {
@@ -439,6 +482,7 @@ export function evaluateAdvice(input: {
     ...(goal && goal.trim() ? { goal: goal.trim() } : {}),
     actions,
     summary,
+    anomalies: anomalyReport,
   });
 }
 
@@ -449,6 +493,7 @@ export async function composeAdvice(
 ): Promise<AdviceResult> {
   const trimmedGoal = typeof goal === "string" ? goal.trim() : "";
   const offlineHours = options.offlineHours ?? DEFAULT_OFFLINE_HOURS;
+  const nowFn = options.now ?? options.journal?.now ?? (() => new Date());
 
   const [status, logoff, objectives] = await Promise.all([
     composeStatus(bridge),
@@ -460,13 +505,11 @@ export async function composeAdvice(
     ? await composeSessionPlan(bridge, trimmedGoal)
     : null;
 
+  const journalEnabled = isJournalEnabled(options.journal);
   let journalEntries: JournalEntry[] = [];
-  if (isJournalEnabled(options.journal)) {
+  if (journalEnabled) {
     try {
-      journalEntries = readJournalTail(
-        JOURNAL_PATTERN_LOOKBACK,
-        options.journal,
-      ).entries;
+      journalEntries = readJournalEntries(options.journal).entries;
     } catch {
       journalEntries = [];
     }
@@ -478,6 +521,8 @@ export async function composeAdvice(
     objectives,
     sessionPlan,
     journalEntries,
+    journalEnabled,
+    now: nowFn(),
     goal: trimmedGoal || undefined,
   });
 }

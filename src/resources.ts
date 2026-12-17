@@ -256,7 +256,7 @@ export const TOOL_CATALOG = [
     title: "Get 30-second daily briefing",
     read_only: true,
     description:
-      "One-call daily briefing composing advise, active objectives, near-miss crafting schemas (fuel excluded), and opt-in local journal patterns into a concise 30-second narratable summary.",
+      "One-call daily briefing composing advise, active objectives, near-miss crafting schemas (fuel excluded), 7-day local journal trends, and anomaly detection into a concise 30-second narratable summary.",
     arguments: {
       goal: "string (optional)",
       offline_hours: "number > 0 (default: 8)",
@@ -273,6 +273,17 @@ export const TOOL_CATALOG = [
       "list_recipes",
       "preview_recipe",
     ],
+  },
+  {
+    name: "track_goals",
+    title: "Track and list local pilot goals",
+    read_only: true,
+    description:
+      "Records goal intent to the opt-in local journal (or returns not_recorded when journal is off) and lists tracked goals with first_seen, last_seen, days_active, and live related_objective state without fabricating progress.",
+    arguments: {
+      goal: "string (optional — omit to list tracked goals)",
+    },
+    composes_downstream: ["list_objectives"],
   },
 ] as const;
 
@@ -323,7 +334,7 @@ export function registerResources(
     {
       title: "Muad'Dib tool catalog",
       description:
-        "Read-only catalog of all 14 Muad'Dib tools, 4 prompts, 3 resources, and the 19-tool observe allowlist.",
+        "Read-only catalog of all 15 Muad'Dib tools, 4 prompts, 3 resources, and the 19-tool observe allowlist.",
       mimeType: "application/json",
     },
     async (uri) =>

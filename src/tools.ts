@@ -14,6 +14,7 @@ import { composeAdvice } from "./advise.js";
 import { composeBriefing } from "./briefing.js";
 import type { Bridge } from "./bridge.js";
 import { BridgeError } from "./bridge.js";
+import { composeTrackGoals } from "./goals.js";
 import {
   type JournalOptions,
   recordPlanCraft,
@@ -45,7 +46,7 @@ const actionAnnotations = {
  * when `MUADDIB_ACTIONS=1` (or `options.enabled === true`).
  *
  * When disabled (the default), NO action tools are registered at all, leaving
- * the read-only 14-tool surface completely untouched.
+ * the read-only 15-tool surface completely untouched.
  */
 export function registerActionTools(
   server: any,
@@ -461,7 +462,7 @@ export function registerTools(
     {
       title: "Get 30-second daily briefing",
       description:
-        "One-call daily briefing composing advise, active objectives, near-miss crafting schemas (fuel excluded), and opt-in local journal alert patterns into a compact structured summary an AI can narrate in 30 seconds.",
+        "One-call daily briefing composing advise, active objectives, near-miss crafting schemas (fuel excluded), 7-day local journal history trends, and anomaly detection into a compact structured summary an AI can narrate in 30 seconds.",
       inputSchema: {
         goal: z.string().optional(),
         offline_hours: z.number().positive().default(8),
@@ -482,6 +483,28 @@ export function registerTools(
             offlineHours: offline_hours,
             journal: options.journal,
           }),
+        );
+      } catch (e) {
+        return err(e);
+      }
+    },
+  );
+
+  server.registerTool(
+    "track_goals",
+    {
+      title: "Track and list local pilot goals",
+      description:
+        "Read-only goal tracker over the opt-in local journal (MUADDIB_JOURNAL=1). With goal: records intent locally when journal is enabled (or returns not_recorded with explanation when off). Without goal: lists tracked goals with first_seen, last_seen, days_active, and live related_objective state without fabricating progress.",
+      inputSchema: {
+        goal: z.string().optional(),
+      },
+      annotations: readOnly,
+    },
+    async ({ goal }: { goal?: string }) => {
+      try {
+        return ok(
+          await composeTrackGoals(bridge, goal, { journal: options.journal }),
         );
       } catch (e) {
         return err(e);

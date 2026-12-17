@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import {
   BridgeError,
@@ -8,7 +9,12 @@ import {
   resolveGhostProtocolPath,
 } from "./downstream.js";
 import { fixForDownstreamError } from "./doctor.js";
-import { type JournalOptions, recordWatchAlert } from "./journal.js";
+import {
+  type JournalOptions,
+  recordSessionEnd,
+  recordSessionStart,
+  recordWatchAlert,
+} from "./journal.js";
 import { ALERT_THRESHOLDS } from "./status.js";
 import { getStrings, interpolate } from "./strings.js";
 
@@ -34,6 +40,7 @@ export interface WatchSample {
     hull_damage?: number | null;
     fuel?: number | null;
     fuel_capacity?: number | null;
+    fuel_burn_per_minute?: number | null;
     fuel_minutes_left?: number | null;
     cargo_used?: number | null;
     cargo_capacity?: number | null;
@@ -500,10 +507,21 @@ export async function runWatch(options: WatchOptions = {}): Promise<WatchResult>
     };
   }
 
+  const sessionId = `watch-${crypto.randomUUID().slice(0, 8)}`;
+  const startedAtMs = now().getTime();
+  const modeLabel: "live" | "mock" = isMock ? "mock" : "live";
+  let lastFuelBurnPerMin: number | null = null;
+  let endReason: string = "completed";
+
+  recordSessionStart("watch", modeLabel, sessionId, {
+    ...options.journal,
+    now,
+  });
+
   writeLine(
     interpolate(w.started, {
       timestamp: now().toISOString(),
-      mode: isMock ? "mock" : "live",
+      mode: modeLabel,
       intervalSeconds,
       notifySuffix: notifyEnabled ? w.startedNotifySuffix : "",
     }),
@@ -514,6 +532,7 @@ export async function runWatch(options: WatchOptions = {}): Promise<WatchResult>
   try {
     while (!signal?.aborted) {
       if (maxPolls !== undefined && polls >= maxPolls) {
+        endReason = "completed";
         return {
           exitCode: 0,
           polls,
@@ -526,13 +545,19 @@ export async function runWatch(options: WatchOptions = {}): Promise<WatchResult>
       try {
         const sample = await fetchSample();
         lastTransientError = null;
+        if (
+          typeof sample.vitals?.fuel_burn_per_minute === "number" &&
+          Number.isFinite(sample.vitals.fuel_burn_per_minute)
+        ) {
+          lastFuelBurnPerMin = sample.vitals.fuel_burn_per_minute;
+        }
         const alerts = tracker.evaluate(sample);
         if (alerts.length > 0) {
           recordWatchAlert(
             sample,
             alerts,
-            isMock ? "mock" : "live",
-            options.journal,
+            modeLabel,
+            { ...options.journal, now },
           );
         }
         for (const alert of alerts) {
@@ -552,6 +577,7 @@ export async function runWatch(options: WatchOptions = {}): Promise<WatchResult>
           mapped.code === "api_disabled" ||
           mapped.code === "permission_denied"
         ) {
+          endReason = mapped.code;
           writeError(
             interpolate(w.terminalStopped, {
               timestamp: now().toISOString(),
@@ -587,6 +613,7 @@ export async function runWatch(options: WatchOptions = {}): Promise<WatchResult>
 
       if (signal?.aborted) break;
       if (maxPolls !== undefined && polls >= maxPolls) {
+        endReason = "completed";
         return {
           exitCode: 0,
           polls,
@@ -598,6 +625,7 @@ export async function runWatch(options: WatchOptions = {}): Promise<WatchResult>
       await sleep(intervalSeconds * 1000, signal);
     }
 
+    endReason = "aborted";
     writeLine(interpolate(w.stopped, { timestamp: now().toISOString() }));
     return {
       exitCode: 0,
@@ -606,6 +634,20 @@ export async function runWatch(options: WatchOptions = {}): Promise<WatchResult>
       terminatedReason: "aborted",
     };
   } finally {
+    const durationSec = Math.max(0, Math.round((now().getTime() - startedAtMs) / 1000));
+    recordSessionEnd(
+      "watch",
+      modeLabel,
+      sessionId,
+      durationSec,
+      {
+        polls,
+        alerts_count: emittedAlerts.length,
+        reason: endReason,
+        fuel_burn_per_minute: lastFuelBurnPerMin,
+      },
+      { ...options.journal, now },
+    );
     await downstream?.close?.();
   }
 }

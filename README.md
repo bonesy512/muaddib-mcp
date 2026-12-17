@@ -9,9 +9,9 @@
 
 A trustworthy, local-only, observe-only [Model Context Protocol (MCP)](https://modelcontextprotocol.io) layer over **EVE Frontier**'s official Ghost Protocol server (`ghostprotocol.exe`).
 
-EVE Frontier's official Ghost Protocol MCP server exposes 301 tools across 13 scopes, including flight, fitting, cargo destruction, and on-chain wallet signing. **Muad'Dib (`muaddib-mcp`)** wraps that local server behind fourteen narrow, read-only tools, four MCP prompts, three read-only MCP resources, a live watch CLI, a boarded-ship `validate` harness, an opt-in local journal, and an opt-in local plugin API designed for AI assistants (Antigravity/Gemini, Claude Desktop, Claude Code, Cursor, VS Code, Ollama), stripping sensitive identity, coordinate, and other-player data before anything reaches the model.
+EVE Frontier's official Ghost Protocol MCP server exposes 301 tools across 13 scopes, including flight, fitting, cargo destruction, and on-chain wallet signing. **Muad'Dib (`muaddib-mcp`)** wraps that local server behind fifteen narrow, read-only tools, four MCP prompts, three read-only MCP resources, a live watch CLI, a boarded-ship `validate` harness, an opt-in local journal with 7-day history and anomaly detection, and an opt-in local plugin API designed for AI assistants (Antigravity/Gemini, Claude Desktop, Claude Code, Cursor, VS Code, Ollama), stripping sensitive identity, coordinate, and other-player data before anything reaches the model.
 
-> **Read-only by default (`1.0.0-rc.2`).** Muad'Dib pairs read-only under program name `muaddib` (`--scopes observe`, overridable via `MUADDIB_PROGRAM`) and exposes only 14 read-only tools out of the box. Opt-in, confirmation-gated v2 action tools (`craft`, `raise_shield`, and preview-only `mine`) are **off by default** (not registered unless `MUADDIB_ACTIONS=1`) and use a separate `muaddib-actions` pairing—see [docs/V2-ACTIONS.md](./docs/V2-ACTIONS.md).
+> **Read-only by default (`1.0.0-rc.2`).** Muad'Dib pairs read-only under program name `muaddib` (`--scopes observe`, overridable via `MUADDIB_PROGRAM`) and exposes only 15 read-only tools out of the box. Opt-in, confirmation-gated v2 action tools (`craft`, `raise_shield`, and preview-only `mine`) are **off by default** (not registered unless `MUADDIB_ACTIONS=1`) and use a separate `muaddib-actions` pairing—see [docs/V2-ACTIONS.md](./docs/V2-ACTIONS.md).
 
 ## How Muad'Dib Compares
 
@@ -54,7 +54,8 @@ Every tool is annotated `readOnlyHint: true`, `destructiveHint: false`, `idempot
 - `advise` — Deterministic ranked next actions composing `get_status`, `safe_to_log_off`, `get_objectives`, optional `plan_session(goal)`, and opt-in local journal recurring `watch_alert` patterns (critical alerts first, then log-off risks and patterns, crafting opportunities, and objective steps, every action traced to a datum).
 - `compare_materials` — Compares a Digital Chemistry property across cargo stacks (capped `show_info` fan-out) and optionally analyzed rocks (`get_rock_analysis` SNR bands), ranking exact cargo values ahead of uncertain bands and labeling every rock band `uncertain: true`.
 - `plan_route` — Read-only local system navigation advisor matching `destination` against current-system landmarks/sites (or returning `closest_matches` honestly), reporting `distance_km` (`null` when unknown), Torch/Cast readiness, fuel estimate labeled `estimate`, hazards, and checklist with zero coordinates.
-- `get_briefing` — One-call daily briefing composing `advise`, active objectives, near-miss crafting schemas (fuel excluded), and opt-in local journal patterns into a concise summary an AI can narrate in 30 seconds.
+- `get_briefing` — One-call daily briefing composing `advise`, active objectives, near-miss crafting schemas (fuel excluded), 7-day local journal trends, and statistical anomaly detection (quiet under 3 sessions) into a concise summary an AI can narrate in 30 seconds.
+- `track_goals` — Read-only local goal tracker: records goal intent to the opt-in journal (`MUADDIB_JOURNAL=1`, returning `not_recorded` when off) or lists tracked goals with `first_seen`, `last_seen`, `days_active`, and live `related_objective` state without fabricating progress.
 
 See [docs/TOOLS.md](./docs/TOOLS.md) for full input schemas, output shapes, `--mock` example responses, error codes, prompts, and resources.
 
@@ -216,13 +217,16 @@ Replace `/path/to/ghost-protocol-mcp/dist/index.js` with your local path (on Win
 }
 ```
 
-## Examples
+## Examples & Ecosystem
 
-See [examples/](./examples/) for ready-to-use read-only copilot recipes:
+See [examples/](./examples/) for copilot prompt recipes, ready-to-install plugins, a standalone Discord webhook bridge, and an offline local journal dashboard:
 
-- [Morning Briefing (`examples/morning-briefing.md`)](./examples/morning-briefing.md) — `get_status` daily briefing with in-code alerts.
+- [Morning Briefing (`examples/morning-briefing.md`)](./examples/morning-briefing.md) — `get_status` / `get_briefing` daily briefing with in-code alerts.
 - [Crafting Planner (`examples/crafting-planner.md`)](./examples/crafting-planner.md) — `plan_craft` multi-step build tree, raw shopping list, and `get_schemas` near-miss workflow.
 - [Material Hunt (`examples/material-hunt.md`)](./examples/material-hunt.md) — `get_inventory` `property_filter` + `analyze_material` hold and rock workflow.
+- [Example Plugins Pack (`examples/plugins/`)](./examples/plugins/README.md) — Three conformance-safe local plugins (`fuel-margin`, `objective-reminder`, `cargo-value`) ready for `~/.muaddib/plugins/`.
+- [Standalone Discord Bridge (`examples/discord-bridge/`)](./examples/discord-bridge/README.md) — Separate `package.json` (`discord.js` kept out of core) posting `watch` alerts and daily briefings to `DISCORD_WEBHOOK_URL`.
+- [Offline Web Dashboard (`examples/dashboard/`)](./examples/dashboard/README.md) — Single static HTML file ([index.html](./examples/dashboard/index.html)), zero build step, zero network requests, reading `~/.muaddib/journal.jsonl` via file picker or drag-drop with inline SVG charts.
 
 ## Development & `--mock` Mode
 
@@ -246,7 +250,7 @@ npm run preflight
 
 ## Documentation
 
-- [Tool Reference (`docs/TOOLS.md`)](./docs/TOOLS.md) — Full schemas, output shapes, `--mock` examples, error codes, and downstream mappings for all 14 read-only tools, plus the 4 MCP prompts and 3 MCP resources.
+- [Tool Reference (`docs/TOOLS.md`)](./docs/TOOLS.md) — Full schemas, output shapes, `--mock` examples, error codes, and downstream mappings for all 15 read-only tools, plus the 4 MCP prompts and 3 MCP resources.
 - [V2 Action Tools (`docs/V2-ACTIONS.md`)](./docs/V2-ACTIONS.md) — Opt-in (`MUADDIB_ACTIONS=1`, default off) confirmation-gated actions (`craft`, `raise_shield`, preview-only `mine`), separate `muaddib-actions` pairing, safety stops, `ACTION_ALLOWLIST`, permanent bans, and revocation.
 - [Plugin API (`docs/PLUGINS.md`)](./docs/PLUGINS.md) — Opt-in local JS plugin guide (`MUADDIB_PLUGINS=1`), security boundaries, `ctx` API, and working example plugin.
 - [Architecture (`docs/ARCHITECTURE.md`)](./docs/ARCHITECTURE.md) — Data-flow diagram, trust boundary, 19-tool allowlist, error contract, session latching, and sanitization rules.

@@ -80,6 +80,7 @@ const EXPECTED_MUADDIB_TOOLS = [
   "compare_materials",
   "plan_route",
   "get_briefing",
+  "track_goals",
 ] as const;
 
 const DOCUMENTED_ERROR_CODES = [
@@ -192,7 +193,7 @@ describe("Muad'Dib trust & contract conformance", () => {
     }
   });
 
-  it("all 14 Muad'Dib MCP tools are registered with strict readOnly annotations", async () => {
+  it("all 15 Muad'Dib MCP tools are registered with strict readOnly annotations", async () => {
     const bridge = new MockBridge();
     await bridge.connect();
 
@@ -213,7 +214,7 @@ describe("Muad'Dib trust & contract conformance", () => {
 
     try {
       const { tools } = await client.listTools();
-      assert.equal(tools.length, 14);
+      assert.equal(tools.length, 15);
       assert.deepEqual(
         tools.map((t) => t.name).sort(),
         [...EXPECTED_MUADDIB_TOOLS].sort(),

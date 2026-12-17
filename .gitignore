@@ -12,7 +12,7 @@ dist/
 .muaddib/
 journal.jsonl
 *.jsonl
-plugins/
+/plugins/
 
 # Logs, packs, and OS/editor artifacts
 *.log

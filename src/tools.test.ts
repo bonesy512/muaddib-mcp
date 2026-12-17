@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -40,12 +41,19 @@ import {
   resolveProgramName,
 } from "./downstream.js";
 import { buildPairCommand, formatDoctorReport, runDoctor } from "./doctor.js";
+import { composeBriefing } from "./briefing.js";
+import { composeTrackGoals } from "./goals.js";
+import {
+  analyzeSevenDayHistory,
+  detectJournalAnomalies,
+} from "./history.js";
 import {
   appendJournalEntry,
   formatJournalOffGuide,
   formatJournalTail,
   isJournalEnabled,
   parseJournalArgs,
+  readJournalEntries,
   readJournalTail,
 } from "./journal.js";
 import { evaluateSafeToLogOff } from "./logoff.js";
@@ -216,7 +224,7 @@ async function createMockDownstreamHarness(
 }
 
 describe("ghost-protocol-mcp tools (MockBridge)", () => {
-  it("registers all fourteen read-only tools against MockBridge with unchanged existing schemas", async () => {
+  it("registers all fifteen read-only tools against MockBridge with unchanged existing schemas", async () => {
     const { client, close } = await createTestClient(new MockBridge());
     try {
       const { tools } = await client.listTools();
@@ -237,6 +245,7 @@ describe("ghost-protocol-mcp tools (MockBridge)", () => {
           "compare_materials",
           "plan_route",
           "get_briefing",
+          "track_goals",
         ],
       );
       for (const name of [
@@ -3803,7 +3812,7 @@ describe("v0.4 MCP prompts, resources, and local journal", () => {
         resources: string[];
         downstream_allowlist_count: number;
       };
-      assert.equal(toolsJson.tool_count, 14);
+      assert.equal(toolsJson.tool_count, 15);
       assert.equal(toolsJson.prompts.length, 4);
       assert.equal(toolsJson.resources.length, 3);
       assert.equal(toolsJson.downstream_allowlist_count, DOWNSTREAM_ALLOWLIST.length);
@@ -3975,18 +3984,25 @@ describe("v0.4 MCP prompts, resources, and local journal", () => {
         .readFileSync(journalPath, "utf8")
         .trim()
         .split(/\r?\n/);
-      // Expect 4 entries: plan_craft, plan_session, 1 mock watch_alert (overheat crossing), + 1 direct entry
-      assert.equal(rawLines.length, 4);
+      // Expect 6 entries: plan_craft, plan_session, watch session_start, 1 mock watch_alert, watch session_end, + 1 direct entry
+      assert.equal(rawLines.length, 6);
 
       const parsed = rawLines.map((l) => JSON.parse(l) as Record<string, unknown>);
       assert.deepEqual(
         parsed.map((e) => e.event),
-        ["plan_craft", "plan_session", "watch_alert", "watch_alert"],
+        [
+          "plan_craft",
+          "plan_session",
+          "session_start",
+          "watch_alert",
+          "session_end",
+          "watch_alert",
+        ],
       );
       assert.equal(parsed[0].target, "Displacement Shield");
       assert.equal(parsed[1].goal, "displacement shield");
-      assert.equal(parsed[2].mode, "mock");
-      assert.equal((parsed[3].nested as { safe: number }).safe, 42);
+      assert.equal(parsed[3].mode, "mock");
+      assert.equal((parsed[5].nested as { safe: number }).safe, 42);
 
       // Zero forbidden keys in any written journal line
       const forbiddenJournalKeys = [
@@ -4028,11 +4044,11 @@ describe("v0.4 MCP prompts, resources, and local journal", () => {
       assert.deepEqual(parseJournalArgs(["--off"]), { tail: 20, off: true });
 
       const tailData = readJournalTail(2, { filePath: journalPath });
-      assert.equal(tailData.total, 4);
+      assert.equal(tailData.total, 6);
       assert.equal(tailData.entries.length, 2);
 
       const tailOut = formatJournalTail(2, enabledOpts);
-      assert.match(tailOut, /Showing last 2 of 4/);
+      assert.match(tailOut, /Showing last 2 of 6/);
       assert.match(tailOut, /\[watch_alert\]/);
 
       const offOut = formatJournalOffGuide(enabledOpts);
@@ -5591,7 +5607,7 @@ describe("Muad'Dib V2 action tools (design-gated & safety-first)", () => {
     await clientOff.connect(cT);
     try {
       const { tools } = await clientOff.listTools();
-      assert.equal(tools.length, 14, "Only the 14 read-only tools exist when MUADDIB_ACTIONS is off");
+      assert.equal(tools.length, 15, "Only the 15 read-only tools exist when MUADDIB_ACTIONS is off");
       for (const actionName of ["craft", "raise_shield", "mine"]) {
         assert.equal(
           tools.some((t) => t.name === actionName),
@@ -6465,7 +6481,7 @@ describe("Muad'Dib V2 action tools (design-gated & safety-first)", () => {
 });
 
 describe("Muad'Dib sprint: validate harness, get_briefing, and i18n strings", () => {
-  it("validate --mock runs all 14 read-only tools once, checks downstream shapes, and passes cleanly", async () => {
+  it("validate --mock runs all 15 read-only tools once, checks downstream shapes, and passes cleanly", async () => {
     assert.deepEqual(parseValidateArgs([]), { mock: false, json: false });
     assert.deepEqual(parseValidateArgs(["--mock", "--json"]), {
       mock: true,
@@ -6476,7 +6492,7 @@ describe("Muad'Dib sprint: validate harness, get_briefing, and i18n strings", ()
     assert.equal(report.ok, true);
     assert.equal(report.mode, "mock");
     assert.equal(report.connect_error, null);
-    assert.equal(report.tools.length, 14);
+    assert.equal(report.tools.length, 15);
     assert.equal(
       report.tools.every((t) => t.passed && t.forbidden_keys_found.length === 0),
       true,
@@ -6494,7 +6510,8 @@ describe("Muad'Dib sprint: validate harness, get_briefing, and i18n strings", ()
     const formatted = formatValidateReport(report);
     assert.match(formatted, /Muad'Dib Validate — Boarded-Ship Checklist \(mode: mock\)/);
     assert.match(formatted, /\[PASS\] get_briefing/);
-    assert.match(formatted, /Validation PASSED: 14\/14 read-only tools/);
+    assert.match(formatted, /\[PASS\] track_goals/);
+    assert.match(formatted, /Validation PASSED: 15\/15 read-only tools/);
   });
 
   it("validate detects breaking missing downstream keys (ok: false) and informational new keys ([DRIFT])", async () => {
@@ -6804,5 +6821,458 @@ describe("Muad'Dib sprint: validate harness, get_briefing, and i18n strings", ()
         "hull_drop:Hull dropped from 100% to 80% (-20%).",
       ],
     );
+  });
+});
+
+describe("Muad'Dib intelligence + ecosystem stride", () => {
+  it("watch records session_start/session_end only when opt-in journal is enabled and 7-day history computes trends & goal completion signals", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "muaddib-history-"));
+    const journalPath = path.join(tmpDir, "journal.jsonl");
+    const nowRef = new Date("2026-12-17T12:00:00.000Z");
+
+    try {
+      // 1. Journal OFF -> watch creates NO file
+      await runWatch({
+        mock: true,
+        intervalSeconds: 1,
+        maxPolls: 2,
+        writeLine: () => {},
+        writeError: () => {},
+        sleep: async () => {},
+        journal: { enabled: false, filePath: journalPath },
+      });
+      assert.equal(fs.existsSync(journalPath), false);
+
+      // 2. Journal ON -> watch appends session_start + session_end cleanly
+      let clockMs = Date.parse("2026-12-17T11:00:00.000Z");
+      await runWatch({
+        mock: true,
+        intervalSeconds: 1,
+        maxPolls: 2,
+        writeLine: () => {},
+        writeError: () => {},
+        sleep: async () => {
+          clockMs += 60_000; // +1 min elapsed
+        },
+        now: () => new Date(clockMs),
+        journal: { enabled: true, filePath: journalPath },
+      });
+      const recorded = readJournalEntries({ filePath: journalPath }).entries;
+      assert.equal(
+        recorded.some((e) => e.event === "session_start" && e.source === "watch"),
+        true,
+      );
+      const endEv = recorded.find(
+        (e) => e.event === "session_end" && e.source === "watch",
+      );
+      assert.ok(endEv);
+      assert.equal(typeof endEv.duration_seconds, "number");
+      assert.ok((endEv.duration_seconds as number) >= 60);
+
+      // 3. 7-day history trends (increasing, decreasing, stable) + plan_session completion signals
+      const dayMs = 86_400_000;
+      const isoAgo = (daysAgo: number, extraMin = 0) =>
+        new Date(nowRef.getTime() - daysAgo * dayMs + extraMin * 60_000).toISOString();
+
+      const entries = [
+        { timestamp: isoAgo(5), event: "session_start" as const, source: "watch", session_id: "w1" },
+        { timestamp: isoAgo(5, 30), event: "session_end" as const, source: "watch", session_id: "w1", duration_seconds: 1800 },
+        { timestamp: isoAgo(2), event: "session_start" as const, source: "server", session_id: "s1" },
+        { timestamp: isoAgo(2, 10), event: "session_end" as const, source: "server", session_id: "s1", duration_seconds: 600 },
+        // overheat: 1 in first half, 3 in second half -> increasing
+        { timestamp: isoAgo(5, 5), event: "watch_alert" as const, alerts: [{ code: "overheat" }] },
+        { timestamp: isoAgo(1, 5), event: "watch_alert" as const, alerts: [{ code: "overheat" }] },
+        { timestamp: isoAgo(1, 10), event: "watch_alert" as const, alerts: [{ code: "overheat" }] },
+        { timestamp: isoAgo(0.5), event: "watch_alert" as const, alerts: [{ code: "overheat" }] },
+        // low_fuel_2h: 2 in first half, 1 in second half -> decreasing
+        { timestamp: isoAgo(6), event: "watch_alert" as const, alerts: [{ code: "low_fuel_2h" }] },
+        { timestamp: isoAgo(5), event: "watch_alert" as const, alerts: [{ code: "low_fuel_2h" }] },
+        { timestamp: isoAgo(1), event: "watch_alert" as const, alerts: [{ code: "low_fuel_2h" }] },
+        // hull_drop: 1 in first half, 1 in second half -> stable
+        { timestamp: isoAgo(5), event: "watch_alert" as const, alerts: [{ code: "hull_drop" }] },
+        { timestamp: isoAgo(1), event: "watch_alert" as const, alerts: [{ code: "hull_drop" }] },
+        // plan_session goals
+        { timestamp: isoAgo(4), event: "plan_session" as const, goal: "Shelter", matched_objectives: ["Shelter"] },
+        { timestamp: isoAgo(2), event: "plan_session" as const, goal: "Build Torch", matched_objectives: ["Cast Readiness"] },
+        { timestamp: isoAgo(1), event: "plan_session" as const, goal: "Unknown Custom Target", matched_objectives: [] },
+      ];
+
+      const objectives = [
+        { title: "Shelter", done: true, steps: [{ label: "Print Shield", done: true }] },
+        { title: "Cast Readiness", done: false, steps: [{ label: "Fit Torch", done: false }] },
+      ];
+
+      const hist = analyzeSevenDayHistory(entries, objectives, {
+        enabled: true,
+        now: nowRef,
+      });
+
+      assert.equal(hist.sessions_count, 2);
+      assert.equal(hist.watch_sessions_count, 1);
+      assert.equal(hist.server_sessions_count, 1);
+      assert.equal(hist.total_watch_time_seconds, 1800);
+      assert.equal(hist.total_watch_time_minutes, 30);
+      assert.equal(hist.watch_time_source, "recorded");
+
+      const byCode = new Map(hist.recurring_alerts.map((r) => [r.code, r]));
+      assert.equal(byCode.get("overheat")?.trend, "increasing");
+      assert.equal(byCode.get("overheat")?.trend_source, "estimate");
+      assert.equal(byCode.get("low_fuel_2h")?.trend, "decreasing");
+      assert.equal(byCode.get("hull_drop")?.trend, "stable");
+
+      const byGoal = new Map(hist.goals_from_plan_session.map((g) => [g.goal, g]));
+      assert.equal(byGoal.get("Shelter")?.completion_signal, "completed");
+      assert.equal(byGoal.get("Shelter")?.signal_source, "estimate");
+      assert.equal(byGoal.get("Build Torch")?.completion_signal, "in_progress");
+      assert.equal(byGoal.get("Unknown Custom Target")?.completion_signal, "unmatched");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("track_goals enforces opt-in recording (not_recorded when off) and lists tracked goals without fabricating progress", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "muaddib-goals-"));
+    const journalPath = path.join(tmpDir, "journal.jsonl");
+    const mockBridge = new MockBridge();
+
+    try {
+      // 1. Journal OFF -> returns not_recorded and NEVER creates file
+      const offRes = await composeTrackGoals(mockBridge, "Print Displacement Shield", {
+        journal: { enabled: false, filePath: journalPath },
+      });
+      assert.equal(offRes.mode, "record");
+      if (offRes.mode === "record") {
+        assert.equal(offRes.recorded, false);
+        assert.equal(offRes.status, "not_recorded");
+        assert.match(offRes.reason ?? "", /MUADDIB_JOURNAL/);
+        assert.equal(offRes.related_objective?.title, "Shelter");
+      }
+      assert.equal(fs.existsSync(journalPath), false);
+
+      // 2. Journal ON -> records explicit goal_track & combines with plan_session in list mode
+      const day1 = new Date("2026-12-14T10:00:00.000Z");
+      const day4 = new Date("2026-12-17T10:00:00.000Z");
+
+      const rec1 = await composeTrackGoals(mockBridge, "Shelter", {
+        journal: { enabled: true, filePath: journalPath, now: () => day1 },
+      });
+      assert.equal(rec1.mode, "record");
+      if (rec1.mode === "record") {
+        assert.equal(rec1.recorded, true);
+        assert.equal(rec1.status, "recorded");
+      }
+
+      const rec2 = await composeTrackGoals(mockBridge, "Unrelated Exploration Goal", {
+        journal: { enabled: true, filePath: journalPath, now: () => day4 },
+      });
+      assert.equal(rec2.mode, "record");
+      if (rec2.mode === "record") {
+        assert.equal(rec2.recorded, true);
+        assert.equal(rec2.related_objective, null);
+        assert.match(rec2.progress_note, /not fabricated/i);
+      }
+
+      const listed = await composeTrackGoals(mockBridge, undefined, {
+        journal: { enabled: true, filePath: journalPath },
+        now: () => day4,
+      });
+      assert.equal(listed.mode, "list");
+      if (listed.mode === "list") {
+        assert.equal(listed.journal_enabled, true);
+        assert.equal(listed.total_goals, 2);
+        const shelter = listed.goals.find((g) => g.goal === "Shelter");
+        assert.ok(shelter);
+        assert.equal(shelter.first_seen, "2026-12-14T10:00:00.000Z");
+        assert.equal(shelter.days_active, 3);
+        assert.equal(shelter.related_objective?.title, "Shelter");
+        assert.equal(shelter.related_objective?.done, true);
+
+        const unrelated = listed.goals.find(
+          (g) => g.goal === "Unrelated Exploration Goal",
+        );
+        assert.ok(unrelated);
+        assert.equal(unrelated.days_active, 0);
+        assert.equal(unrelated.related_objective, null);
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("anomaly detection stays explicitly quiet under 3 sessions and triggers deterministic outliers once >= 3 sessions exist", async () => {
+    const nowRef = new Date("2026-12-17T12:00:00.000Z");
+    const dayMs = 86_400_000;
+    const minMs = 60_000;
+    const at = (offsetMs: number) => new Date(nowRef.getTime() + offsetMs).toISOString();
+
+    // 1. Quiet case (< 3 sessions): MUST report quiet explicitly even if alerts exist
+    const quietReport = detectJournalAnomalies(
+      [
+        { timestamp: at(-2 * dayMs), event: "session_start", source: "watch", session_id: "s1" },
+        { timestamp: at(-1 * dayMs), event: "session_start", source: "watch", session_id: "s2" },
+        { timestamp: at(-20 * minMs), event: "watch_alert", alerts: [{ code: "overheat" }] },
+        { timestamp: at(-15 * minMs), event: "watch_alert", alerts: [{ code: "overheat" }] },
+        { timestamp: at(-10 * minMs), event: "watch_alert", alerts: [{ code: "overheat" }] },
+      ],
+      { now: nowRef, currentFuelBurnPerMin: 5.0 },
+    );
+    assert.equal(quietReport.status, "quiet");
+    assert.equal(quietReport.session_count, 2);
+    assert.equal(quietReport.min_sessions_required, 3);
+    assert.deepEqual(quietReport.anomalies, []);
+    assert.match(quietReport.message, /insufficient history/i);
+
+    // 2. Active outliers (>= 3 sessions): alert spike + fuel burn jump + heat cluster
+    const outlierEntries = [
+      { timestamp: at(-5 * dayMs), event: "session_start" as const, source: "watch", session_id: "s1" },
+      { timestamp: at(-5 * dayMs + 30 * minMs), event: "session_end" as const, source: "watch", session_id: "s1", duration_seconds: 1800, fuel_burn_per_minute: 2.0 },
+      { timestamp: at(-3 * dayMs), event: "session_start" as const, source: "watch", session_id: "s2" },
+      { timestamp: at(-3 * dayMs + 30 * minMs), event: "session_end" as const, source: "watch", session_id: "s2", duration_seconds: 1800, fuel_burn_per_minute: 2.1 },
+      { timestamp: at(-2 * dayMs), event: "session_start" as const, source: "watch", session_id: "s3" },
+      { timestamp: at(-2 * dayMs + 30 * minMs), event: "session_end" as const, source: "watch", session_id: "s3", duration_seconds: 1800, fuel_burn_per_minute: 1.9 },
+      // Prior 6d baseline: 2 alerts total (~0.33/day)
+      { timestamp: at(-5 * dayMs + 10 * minMs), event: "watch_alert" as const, alerts: [{ code: "low_fuel_2h" }] },
+      { timestamp: at(-3 * dayMs + 10 * minMs), event: "watch_alert" as const, alerts: [{ code: "low_fuel_2h" }] },
+      // Recent 24h: 4 alerts including 3 overheat alerts clustered inside 15 minutes
+      { timestamp: at(-25 * minMs), event: "watch_alert" as const, alerts: [{ code: "overheat" }] },
+      { timestamp: at(-18 * minMs), event: "watch_alert" as const, alerts: [{ code: "overheat" }] },
+      { timestamp: at(-10 * minMs), event: "watch_alert" as const, alerts: [{ code: "overheat" }] },
+      { timestamp: at(-5 * minMs), event: "watch_alert" as const, alerts: [{ code: "cargo_nearly_full" }] },
+    ];
+
+    const activeReport = detectJournalAnomalies(outlierEntries, {
+      now: nowRef,
+      currentFuelBurnPerMin: 3.4, // +70% vs ~2.0/min baseline
+    });
+    assert.equal(activeReport.status, "active");
+    assert.equal(activeReport.session_count, 3);
+    assert.deepEqual(
+      activeReport.anomalies.map((a) => a.code).sort(),
+      ["alert_frequency_spike", "fuel_burn_rate_change", "heat_event_clustering"],
+    );
+    for (const anomaly of activeReport.anomalies) {
+      assert.equal(anomaly.source, "estimate");
+      assert.ok(Object.keys(anomaly.data).length >= 3);
+    }
+
+    // 3. Wired into get_briefing cleanly with journal fixture
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "muaddib-anom-"));
+    const journalPath = path.join(tmpDir, "journal.jsonl");
+    try {
+      fs.writeFileSync(
+        journalPath,
+        outlierEntries.map((e) => JSON.stringify(e)).join("\n") + "\n",
+        "utf8",
+      );
+      const briefing = await composeBriefing(new MockBridge(), {
+        journal: { enabled: true, filePath: journalPath },
+        now: () => nowRef,
+      });
+      assert.equal(briefing.anomalies.status, "active");
+      assert.ok(briefing.anomalies.anomalies.length >= 2);
+      assert.equal(briefing.history_7d.sessions_count, 3);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("example plugins pack (fuel-margin, objective-reminder, cargo-value) loads cleanly, enforces allowlist, and strips forbidden fields", async () => {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    const pluginPaths = [
+      path.join(repoRoot, "examples", "plugins", "fuel-margin", "fuel-margin.mjs"),
+      path.join(repoRoot, "examples", "plugins", "objective-reminder", "objective-reminder.mjs"),
+      path.join(repoRoot, "examples", "plugins", "cargo-value", "cargo-value.mjs"),
+    ];
+
+    const calledTools: string[] = [];
+    const mockBridge = new MockBridge();
+    const fixtureBridge: Bridge = {
+      connect: async () => {},
+      capabilities: () => mockBridge.capabilities(),
+      request: async <T>(method: string, params?: Record<string, unknown>) =>
+        mockBridge.request<T>(method, params),
+      callAllowlistedDownstream: async <T>(toolName: string, args?: Record<string, unknown>) => {
+        calledTools.push(toolName);
+        if (toolName === "get_vitals") {
+          return {
+            hull_hp: 2000,
+            hull_damage: 0,
+            fuel: 450,
+            fuel_capacity: 600,
+            fuel_burn_per_minute: 2.0,
+            fuel_minutes_left: 225, // 3.8 h
+            ship_name: "SECRET_SHIP_MUST_BE_STRIPPED",
+          } as T;
+        }
+        if (toolName === "get_temperature") {
+          return { internal: 345, external: 330, overheat_at: 500, state: "nominal" } as T;
+        }
+        if (toolName === "list_objectives") {
+          return {
+            objectives: [
+              {
+                title: "Shelter",
+                completed: false,
+                tasks: [
+                  { title: "Mine Ore", completed: true, marker: { x: 1, y: 2, z: 3 } },
+                  { title: "Print Shield", completed: false, marker: { x: 4, y: 5, z: 6 } },
+                ],
+              },
+            ],
+          } as T;
+        }
+        if (toolName === "list_cargo") {
+          return {
+            items: [
+              { item_id: 101, type_name: "C-Salt", quantity: 10, unit: "kg", is_fuel: false },
+              { item_id: 102, type_name: "Common Ore", quantity: 20, unit: "kg", is_fuel: false },
+              { item_id: 103, type_name: "Crude Fuel", quantity: 500, unit: "kg", is_fuel: true },
+            ],
+          } as T;
+        }
+        if (toolName === "show_info") {
+          if (args?.item_id === 101) {
+            return {
+              item_id: 101,
+              properties: [{ name: "entanglement", value: 2.5 }],
+            } as T;
+          }
+          return { item_id: args?.item_id, properties: [{ name: "density", value: 0.4 }] } as T;
+        }
+        return {} as T;
+      },
+    };
+
+    // Copy all three plugins into a temp plugin dir so loadAndRegisterPlugins registers them end-to-end
+    const tmpPluginsDir = fs.mkdtempSync(path.join(os.tmpdir(), "muaddib-pack-"));
+    for (const p of pluginPaths) {
+      fs.copyFileSync(p, path.join(tmpPluginsDir, path.basename(p)));
+    }
+
+    const server = new McpServer({ name: "plugin-pack-test", version: "1.0.0-rc.2" });
+    const loadResult = await loadAndRegisterPlugins(server, fixtureBridge, {
+      enabled: true,
+      dir: tmpPluginsDir,
+      logError: () => {},
+    });
+
+    const client = new Client({ name: "plugin-pack-client", version: "1.0.0-rc.2" });
+    const [cT, sT] = InMemoryTransport.createLinkedPair();
+    await server.connect(sT);
+    await client.connect(cT);
+
+    try {
+      assert.equal(loadResult.loadedCount, 3);
+      assert.equal(loadResult.toolCount, 3);
+      assert.equal(loadResult.errors.length, 0);
+
+      const { tools } = await client.listTools();
+      assert.deepEqual(
+        tools.map((t) => t.name).sort(),
+        [
+          "plugin_cargo_value_summary",
+          "plugin_fuel_margin_check",
+          "plugin_objective_reminder_next",
+        ],
+      );
+      for (const tool of tools) {
+        assert.equal(tool.annotations?.readOnlyHint, true);
+        assert.equal(tool.annotations?.destructiveHint, false);
+      }
+
+      // 1. fuel-margin plugin
+      const fuelRes = await client.callTool({
+        name: "plugin_fuel_margin_check",
+        arguments: { target_hours: 4 },
+      });
+      assert.notEqual(fuelRes.isError, true);
+      const fuelText = getTextContent(fuelRes);
+      assert.equal(fuelText.includes("SECRET_SHIP"), false);
+      const fuelJson = JSON.parse(fuelText) as {
+        status: string;
+        fuel_fill_percent: number;
+        estimated_hours_remaining: number;
+        source: string;
+      };
+      assert.equal(fuelJson.fuel_fill_percent, 75);
+      assert.equal(fuelJson.estimated_hours_remaining, 3.8);
+      assert.equal(fuelJson.status, "below_target");
+      assert.equal(fuelJson.source, "estimate");
+
+      // 2. objective-reminder plugin
+      const objRes = await client.callTool({
+        name: "plugin_objective_reminder_next",
+        arguments: { max_items: 5 },
+      });
+      assert.notEqual(objRes.isError, true);
+      const objText = getTextContent(objRes);
+      assert.equal(objText.includes("marker"), false);
+      const objJson = JSON.parse(objText) as {
+        active_reminders: number;
+        reminders: Array<{ objective: string; next_step: string }>;
+      };
+      assert.equal(objJson.active_reminders, 1);
+      assert.equal(objJson.reminders[0].next_step, "Print Shield");
+
+      // 3. cargo-value plugin (fuel excluded, C-Salt ranks #1 by chemistry score)
+      const cargoRes = await client.callTool({
+        name: "plugin_cargo_value_summary",
+        arguments: {},
+      });
+      assert.notEqual(cargoRes.isError, true);
+      const cargoJson = JSON.parse(getTextContent(cargoRes)) as {
+        fuel_stacks_excluded: number;
+        valuation_source: string;
+        ranked_stacks: Array<{ name: string; chemistry_score: number; is_fuel: boolean }>;
+      };
+      assert.equal(cargoJson.fuel_stacks_excluded, 1);
+      assert.equal(cargoJson.valuation_source, "estimate");
+      assert.equal(cargoJson.ranked_stacks.length, 2);
+      assert.equal(cargoJson.ranked_stacks[0].name, "C-Salt");
+      assert.equal(cargoJson.ranked_stacks[0].chemistry_score, 25);
+      assert.equal(
+        cargoJson.ranked_stacks.every((s) => s.is_fuel === false),
+        true,
+      );
+
+      // Direct fixture ctx test confirming allowlist enforcement across all plugin calls
+      const ctx = createPluginContext(fixtureBridge);
+      const fuelMod = (await import(pathToFileURL(pluginPaths[0]).href)) as {
+        default: { tools: Array<{ handler: (c: typeof ctx, a: Record<string, unknown>) => Promise<Record<string, unknown>> }> };
+      };
+      const directOut = await fuelMod.default.tools[0].handler(ctx, { target_hours: 2 });
+      assert.equal(directOut.status, "healthy");
+
+      assert.equal(
+        calledTools.every((t) => isAllowedDownstreamTool(t)),
+        true,
+      );
+
+      // Verify ecosystem constraints: offline dashboard has zero external requests, core has no discord.js
+      const dashHtml = fs.readFileSync(
+        path.join(repoRoot, "examples", "dashboard", "index.html"),
+        "utf8",
+      );
+      assert.equal(/(?:src|href)\s*=\s*["']https?:/i.test(dashHtml), false);
+      assert.equal(/\bfetch\s*\(/i.test(dashHtml), false);
+      assert.match(dashHtml, /FileReader/);
+      assert.match(dashHtml, /http:\/\/www\.w3\.org\/2000\/svg/);
+
+      const rootPkg = JSON.parse(
+        fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"),
+      ) as { dependencies?: Record<string, string> };
+      assert.equal("discord.js" in (rootPkg.dependencies ?? {}), false);
+      const bridgePkg = JSON.parse(
+        fs.readFileSync(
+          path.join(repoRoot, "examples", "discord-bridge", "package.json"),
+          "utf8",
+        ),
+      ) as { dependencies?: Record<string, string> };
+      assert.equal("discord.js" in (bridgePkg.dependencies ?? {}), true);
+    } finally {
+      await client.close();
+      await server.close();
+      fs.rmSync(tmpPluginsDir, { recursive: true, force: true });
+    }
   });
 });

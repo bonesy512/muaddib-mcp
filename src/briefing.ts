@@ -7,10 +7,16 @@ import {
 import type { Bridge } from "./bridge.js";
 import { stripForbiddenFields } from "./bridge.js";
 import {
+  type AnomalyDetectionReport,
+  type SevenDayHistorySummary,
+  analyzeSevenDayHistory,
+  detectJournalAnomalies,
+} from "./history.js";
+import {
   type JournalEntry,
   type JournalOptions,
   isJournalEnabled,
-  readJournalTail,
+  readJournalEntries,
 } from "./journal.js";
 import {
   DEFAULT_OFFLINE_HOURS,
@@ -19,8 +25,6 @@ import {
 } from "./logoff.js";
 import { type SessionPlan, composeSessionPlan } from "./planner.js";
 import { type StatusBriefing, composeStatus } from "./status.js";
-
-const JOURNAL_LOOKBACK = 100;
 
 export interface BriefingJournalPattern {
   code: string;
@@ -72,6 +76,8 @@ export interface DailyBriefing {
     enabled: boolean;
     recurring_alerts: BriefingJournalPattern[];
   };
+  history_7d: SevenDayHistorySummary;
+  anomalies: AnomalyDetectionReport;
   talking_points: string[];
 }
 
@@ -79,6 +85,7 @@ export interface ComposeBriefingOptions {
   goal?: string;
   offlineHours?: number;
   journal?: JournalOptions;
+  now?: () => Date;
 }
 
 function round1(value: number): number {
@@ -127,6 +134,7 @@ export function evaluateBriefing(input: {
   advice: AdviceResult;
   journalEnabled: boolean;
   journalEntries?: JournalEntry[];
+  now?: Date;
   goal?: string;
 }): DailyBriefing {
   const {
@@ -136,6 +144,7 @@ export function evaluateBriefing(input: {
     advice,
     journalEnabled,
     journalEntries = [],
+    now,
     goal,
   } = input;
 
@@ -212,6 +221,20 @@ export function evaluateBriefing(input: {
     ? extractRecurringJournalPatterns(journalEntries)
     : [];
 
+  const history7d = analyzeSevenDayHistory(
+    journalEnabled ? journalEntries : [],
+    rawObjectives,
+    { enabled: journalEnabled, now },
+  );
+
+  const anomalies = detectJournalAnomalies(
+    journalEnabled ? journalEntries : [],
+    {
+      now,
+      currentFuelBurnPerMin: status.ship.fuel.burn_rate_per_min,
+    },
+  );
+
   const criticalAlerts = urgentAlerts.filter((a) => a.severity === "critical");
   const warningAlerts = urgentAlerts.filter((a) => a.severity === "warning");
 
@@ -264,10 +287,18 @@ export function evaluateBriefing(input: {
       `Closest craft: "${first.name}" on ${first.facility} needs ${first.missing_inputs.join(", ") || `${first.missing_count} input(s)`} (non-fuel cargo only).`,
     );
   }
-  if (recurringAlerts.length > 0) {
+  if (anomalies.anomalies.length > 0) {
+    talkingPoints.push(`Anomaly: ${anomalies.anomalies[0].summary}`);
+  } else if (recurringAlerts.length > 0) {
     const top = recurringAlerts[0];
+    const trendEntry = history7d.recurring_alerts.find((r) => r.code === top.code);
+    const trendNote = trendEntry ? `, trend ${trendEntry.trend} [estimate]` : "";
     talkingPoints.push(
-      `Journal pattern: "${top.code}" fired ${top.count} times recently (latest ${top.latest_timestamp}).`,
+      `Journal pattern: "${top.code}" fired ${top.count} times recently${trendNote} (latest ${top.latest_timestamp}).`,
+    );
+  } else if (journalEnabled && history7d.sessions_count > 0) {
+    talkingPoints.push(
+      `7-day history: ${history7d.sessions_count} session(s), ${history7d.total_watch_time_minutes} min watched (${history7d.watch_time_source}).`,
     );
   }
 
@@ -287,6 +318,8 @@ export function evaluateBriefing(input: {
       enabled: journalEnabled,
       recurring_alerts: recurringAlerts,
     },
+    history_7d: history7d,
+    anomalies,
     talking_points: talkingPoints.slice(0, 5),
   });
 }
@@ -298,6 +331,7 @@ export async function composeBriefing(
   const trimmedGoal =
     typeof options.goal === "string" ? options.goal.trim() : "";
   const offlineHours = options.offlineHours ?? DEFAULT_OFFLINE_HOURS;
+  const nowFn = options.now ?? options.journal?.now ?? (() => new Date());
 
   const [status, logoff, objectives] = await Promise.all([
     composeStatus(bridge),
@@ -313,18 +347,21 @@ export async function composeBriefing(
   let journalEntries: JournalEntry[] = [];
   if (journalEnabled) {
     try {
-      journalEntries = readJournalTail(JOURNAL_LOOKBACK, options.journal).entries;
+      journalEntries = readJournalEntries(options.journal).entries;
     } catch {
       journalEntries = [];
     }
   }
 
+  const nowDate = nowFn();
   const advice = evaluateAdvice({
     status,
     logoff,
     objectives,
     sessionPlan,
     journalEntries,
+    journalEnabled,
+    now: nowDate,
     goal: trimmedGoal || undefined,
   });
 
@@ -335,6 +372,7 @@ export async function composeBriefing(
     advice,
     journalEnabled,
     journalEntries,
+    now: nowDate,
     goal: trimmedGoal || undefined,
   });
 }

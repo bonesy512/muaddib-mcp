@@ -8,7 +8,13 @@ import type { WatchAlert, WatchSample } from "./watch.js";
 export const JOURNAL_ENV_VAR = "MUADDIB_JOURNAL";
 export const DEFAULT_JOURNAL_TAIL = 20;
 
-export type JournalEventType = "watch_alert" | "plan_craft" | "plan_session";
+export type JournalEventType =
+  | "watch_alert"
+  | "plan_craft"
+  | "plan_session"
+  | "session_start"
+  | "session_end"
+  | "goal_track";
 
 export interface JournalEntry {
   timestamp: string;
@@ -194,6 +200,13 @@ export function recordWatchAlert(
             typeof vitals.fuel_capacity === "number"
               ? round1(vitals.fuel_capacity)
               : null,
+          fuel_burn_per_minute:
+            typeof (vitals as { fuel_burn_per_minute?: unknown }).fuel_burn_per_minute ===
+            "number"
+              ? round1(
+                  (vitals as { fuel_burn_per_minute: number }).fuel_burn_per_minute,
+                )
+              : null,
           fuel_minutes_left:
             typeof vitals.fuel_minutes_left === "number"
               ? Math.round(vitals.fuel_minutes_left)
@@ -280,6 +293,125 @@ export function recordPlanSession(
   } catch {
     return false;
   }
+}
+
+export type SessionSource = "server" | "watch";
+
+/**
+ * Records a sanitized `session_start` event (server or watch start).
+ * Strictly opt-in: no-op when MUADDIB_JOURNAL is not enabled.
+ */
+export function recordSessionStart(
+  source: SessionSource,
+  mode: "live" | "mock",
+  sessionId: string,
+  options: JournalOptions = {},
+): boolean {
+  if (!isJournalEnabled(options)) {
+    return false;
+  }
+  try {
+    const result = appendJournalEntry(
+      "session_start",
+      {
+        source,
+        mode,
+        session_id: sessionId,
+      },
+      options,
+    );
+    return result.written;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Records a sanitized `session_end` event (server or watch stop).
+ * Strictly opt-in: no-op when MUADDIB_JOURNAL is not enabled.
+ */
+export function recordSessionEnd(
+  source: SessionSource,
+  mode: "live" | "mock",
+  sessionId: string,
+  durationSeconds: number,
+  extra: {
+    polls?: number;
+    alerts_count?: number;
+    reason?: string;
+    fuel_burn_per_minute?: number | null;
+  } = {},
+  options: JournalOptions = {},
+): boolean {
+  if (!isJournalEnabled(options)) {
+    return false;
+  }
+  try {
+    const safeDuration =
+      Number.isFinite(durationSeconds) && durationSeconds >= 0
+        ? Math.round(durationSeconds)
+        : 0;
+    const result = appendJournalEntry(
+      "session_end",
+      {
+        source,
+        mode,
+        session_id: sessionId,
+        duration_seconds: safeDuration,
+        ...(typeof extra.polls === "number" ? { polls: extra.polls } : {}),
+        ...(typeof extra.alerts_count === "number"
+          ? { alerts_count: extra.alerts_count }
+          : {}),
+        ...(extra.reason ? { reason: extra.reason } : {}),
+        ...(typeof extra.fuel_burn_per_minute === "number" &&
+        Number.isFinite(extra.fuel_burn_per_minute)
+          ? { fuel_burn_per_minute: round1(extra.fuel_burn_per_minute) }
+          : {}),
+      },
+      options,
+    );
+    return result.written;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Records a sanitized explicit goal intent (`track_goals`).
+ * Strictly opt-in: returns `{ written: false }` without creating files when disabled.
+ */
+export function recordGoalTrack(
+  goal: string,
+  matchedObjectives: string[] = [],
+  options: JournalOptions = {},
+): { written: boolean; path: string; entry?: JournalEntry } {
+  const filePath = resolveJournalPath(options.filePath);
+  if (!isJournalEnabled(options)) {
+    return { written: false, path: filePath };
+  }
+  try {
+    return appendJournalEntry(
+      "goal_track",
+      {
+        goal: goal.trim(),
+        matched_objectives: matchedObjectives,
+      },
+      options,
+    );
+  } catch {
+    return { written: false, path: filePath };
+  }
+}
+
+/**
+ * Reads all sanitized journal entries (up to maxEntries most recent) for local
+ * 7-day history, goal tracking, and anomaly detection. Never creates files.
+ */
+export function readJournalEntries(
+  options: JournalOptions = {},
+  maxEntries = 5000,
+): { path: string; exists: boolean; total: number; entries: JournalEntry[] } {
+  return readJournalTail(maxEntries, options);
 }
 
 export function readJournalTail(
@@ -390,6 +522,16 @@ function summarizeEntry(entry: JournalEntry): string {
     const matched = entry.matched ? "matched" : "unmatched";
     const steps = entry.next_steps_count ?? 0;
     return `goal="${goal}" (${matched}, ${steps} next step(s))`;
+  }
+  if (entry.event === "session_start") {
+    return `source=${String(entry.source ?? "unknown")} mode=${String(entry.mode ?? "live")} id=${String(entry.session_id ?? "")}`;
+  }
+  if (entry.event === "session_end") {
+    const dur = typeof entry.duration_seconds === "number" ? `${entry.duration_seconds}s` : "?s";
+    return `source=${String(entry.source ?? "unknown")} mode=${String(entry.mode ?? "live")} duration=${dur} reason=${String(entry.reason ?? "stopped")}`;
+  }
+  if (entry.event === "goal_track") {
+    return `goal="${String(entry.goal ?? "")}"`;
   }
   return JSON.stringify(entry);
 }

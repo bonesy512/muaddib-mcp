@@ -21,7 +21,7 @@ Muad'Dib (`muaddib-mcp`) is a thin, local-only TypeScript MCP server that sits b
 |    • validate -> src/validate.ts (boarded-ship checklist)
 |                                                  |
 |  MCP surface (tools + prompts + resources)       |
-|    14 read-only tools, 4 prompts, 3 resources,   |
+|    15 read-only tools, 4 prompts, 3 resources,   |
 |    opt-in plugins (MUADDIB_PLUGINS=1, default off)|
 |    opt-in v2 actions (MUADDIB_ACTIONS=1, off)    |
 |    Zod validation, retryable: false errors       |

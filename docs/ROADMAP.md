@@ -15,7 +15,7 @@ Most tools in the ecosystem either ask for flight/action scopes, sit behind a pa
 | **EF Helper** | Automation / helper | Acts on your ship using five scopes | Piloting and action execution |
 | **Diogenes** | Paid hosted gateway | Hosted service / remote infrastructure | Managed cloud relay with fees/deposits |
 | **Raw Official `eve-frontier` MCP** | Local `ghostprotocol.exe` | Exposes all **301 tools** across 13 scopes directly to the LLM (including destructive actions, UI mutators inside `observe`, raw coordinates, other players, and wallet signing) | Low-level unfiltered protocol bridge |
-| **Muad'Dib (`muaddib-mcp`)** | **Local, open-source (MIT), free** | **`--scopes observe` only** + 19-tool code-enforced allowlist + 14 sanitized read-only tools | **Watches, warns, and plans—never flies your ship** |
+| **Muad'Dib (`muaddib-mcp`)** | **Local, open-source (MIT), free** | **`--scopes observe` only** + 19-tool code-enforced allowlist + 15 sanitized read-only tools | **Watches, warns, and plans—never flies your ship** |
 
 *(Ghost Protocol pairs under program name `muaddib` by default, overridable via `MUADDIB_PROGRAM`; older `ghost-protocol-mcp` pairings can be revoked in Settings > GHOST PROTOCOL.)*
 
@@ -59,6 +59,7 @@ Most tools in the ecosystem either ask for flight/action scopes, sit behind a pa
 - **`compare_materials` & `plan_route`:** Digital Chemistry property ranking across cargo stacks and analyzed rock SNR bands (verified values ahead of uncertain bands), plus coordinate-free local system route advice with Torch/Cast readiness, fuel estimates, and hazards.
 - **Opt-in local Plugin API (`MUADDIB_PLUGINS=1`) & `setup --client` presets:** Local `~/.muaddib/plugins/` modules constrained to the immutable 19-tool allowlist with forced `readOnly` annotations and per-plugin error isolation, plus client presets for Antigravity, Claude Desktop, Claude Code, Cursor, VS Code, and Ollama.
 - **`get_briefing`, CLI `validate`, & i18n-ready CLI strings:** One-call 30-second daily briefing tool composing `advise`, objectives, near-miss schemas, and journal patterns; `node dist/index.js validate [--mock] [--json]` boarded-ship read-only validation and `docs/official-tools.md` shape-drift harness; and structured English defaults in `src/strings.ts` for `doctor`, `setup`, and `watch`.
+- **Intelligence & Ecosystem Stride:** Opt-in `session_start`/`session_end` journal history with 7-day trends and objective completion signals (`estimate`); `track_goals(goal?)` read-only goal tracker (`not_recorded` when journal is off, zero fabricated progress); deterministic anomaly detection in `advise` and `get_briefing` (quiet under 3 sessions); three conformance-safe example plugins (`examples/plugins/`); standalone Discord webhook bridge (`examples/discord-bridge/`); and single-file offline inline-SVG dashboard (`examples/dashboard/index.html`).
 
 ### v1.0 — Public Release & MCP Registry (Planned)
 

@@ -217,8 +217,11 @@ const EXPECTED_READ_TOOL_KEYS: Readonly<Record<string, readonly string[]>> = {
     "objectives_summary",
     "near_miss_crafting",
     "journal_patterns",
+    "history_7d",
+    "anomalies",
     "talking_points",
   ],
+  track_goals: ["mode", "journal_enabled", "total_goals", "goals", "note"],
 };
 
 const FORBIDDEN_OUTPUT_KEYS = new Set([
@@ -508,6 +511,7 @@ export async function runValidate(
         getArgs: () => ({ destination: sampleDestination }),
       },
       { name: "get_briefing", getArgs: () => ({}) },
+      { name: "track_goals", getArgs: () => ({}) },
     ];
 
     // Append any registered read-only tool not explicitly listed above so none are missed.
