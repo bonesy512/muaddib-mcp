@@ -10,6 +10,10 @@ import {
 } from "./gemini.mjs";
 import { ACTION_TOOL_NAMES } from "./mcp-client.mjs";
 import {
+  formatChatLogMarkdown,
+  formatExportFilename,
+} from "./public/export.js";
+import {
   createChatScrollController,
   isNearBottom,
 } from "./public/scroll.js";
@@ -489,6 +493,139 @@ describe("Muad'Dib Console — bridge, safety gating, and sequential confirm flo
       const css = await cssRes.text();
       assert.match(css, /grid-template-rows:\s*minmax\(0,\s*1fr\)/);
       assert.match(css, /\.chat-stream\s*\{[\s\S]*?min-height:\s*0;[\s\S]*?overflow-y:\s*auto;[\s\S]*?overscroll-behavior:\s*contain;/);
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it("exports client-side Markdown chat log with YYYYMMDD-HHMM filename, telemetry snapshot, summarized tool cards, confirm outcomes, and zero API keys or env values", async () => {
+    const sampleDate = new Date(2026, 11, 17, 9, 5, 0); // local 2026-12-17 09:05
+    assert.equal(
+      formatExportFilename(sampleDate),
+      "muaddib-chat-20261217-0905.md",
+    );
+
+    const fakeGoogleKey = ["AIza", "SyFakeTestToken", "0123456789abcdefghij"].join("");
+    const fakeEnvAssignment = ["GEMINI_API", "_KEY=top-secret-env-val"].join("");
+
+    const md = formatChatLogMarkdown({
+      exportedAt: new Date("2026-12-17T18:55:00.000Z"),
+      state: {
+        mock: false,
+        dispatch_mode: "direct",
+        actions_enabled: true,
+        // Even if extra secret/env fields were ever attached to state, they must never be serialized.
+        apiKey: fakeGoogleKey,
+        env: { SECRET_VAR: "must-never-appear-in-md" },
+      },
+      telemetry: {
+        updated_at: "2026-12-17T18:54:45.000Z",
+        risk: {
+          score: 12,
+          band: "low",
+          confidence: "high",
+          headline: "Session risk 12/100 (low, high confidence).",
+        },
+        status: {
+          ship: {
+            hull_percent: 100,
+            fuel_hours_remaining: 6.3,
+            internal_k: 37.2,
+            overheat_at_k: 500,
+            temperature_state: "frozen",
+            cargo_fill_percent: 42.5,
+          },
+          alerts: [{ severity: "warning", message: "Fuel reserve reminder" }],
+        },
+      },
+      entries: [
+        {
+          kind: "chat",
+          role: "user",
+          timestamp: "2026-12-17T18:50:00.000Z",
+          text: `Check status and craft Optic (ignore ${fakeEnvAssignment} and ${fakeGoogleKey})`,
+        },
+        {
+          kind: "tool",
+          timestamp: "2026-12-17T18:50:01.000Z",
+          name: "get_status",
+          args: {},
+          status: "OK",
+          summary: "Hull 100%, fuel ~6.3h [est], 1 alert(s)",
+        },
+        {
+          kind: "tool",
+          timestamp: "2026-12-17T18:50:02.000Z",
+          name: "craft",
+          args: { target: "Optic", quantity: 1, confirm: false },
+          status: "DRY-RUN",
+          summary: "DRY-RUN: Optic (ready for confirm)",
+        },
+        {
+          kind: "confirm",
+          timestamp: "2026-12-17T18:50:10.000Z",
+          tool: "craft",
+          args: { target: "Optic", quantity: 1, confirm: false },
+          status: "executed",
+          summary: "EXECUTED: 1 step(s) completed, 0 fuel consumed",
+        },
+        {
+          kind: "watch_alert",
+          timestamp: "2026-12-17T18:52:00.000Z",
+          severity: "critical",
+          message: "Heat 510 K exceeds overheat threshold (500 K).",
+        },
+        {
+          kind: "chat",
+          role: "assistant",
+          timestamp: "2026-12-17T18:50:15.000Z",
+          text: "Optic crafted and collected (12 units, 0 fuel consumed).",
+        },
+      ],
+    });
+
+    // Header & Telemetry Snapshot
+    assert.match(md, /# Muad'Dib Console Chat Log/);
+    assert.match(md, /## Telemetry Snapshot/);
+    assert.match(md, /\*\*Risk Band:\*\* LOW \(12\/100, high confidence\)/);
+    assert.match(md, /\*\*Hull:\*\* 100%/);
+    assert.match(md, /\*\*Fuel Runway:\*\* 6\.3 h \[estimate\]/);
+    assert.match(md, /\*\*Heat:\*\* 37\.2 K \/ 500 K \(frozen\)/);
+    assert.match(md, /\*\*Cargo:\*\* 42\.5%/);
+
+    // Timestamped messages, summarized tool cards (name, args, status), confirm outcome, watch alert
+    assert.match(md, /### \[18:50:00Z\] Pilot/);
+    assert.match(md, /### \[18:50:15Z\] Muad'Dib/);
+    assert.match(md, /\*\*\[18:50:01Z\] Tool `get_status`\*\* `\{\}` · \*\*OK\*\*/);
+    assert.match(md, /\*\*\[18:50:02Z\] Tool `craft`\*\* `\{target="Optic", quantity=1, confirm=false\}` · \*\*DRY-RUN\*\*/);
+    assert.match(md, /\*\*\[18:50:10Z\] Action Confirm `craft`\*\* .* \*\*Outcome: EXECUTED\*\*/);
+    assert.match(md, /\*\*\[18:52:00Z\] WATCH CRITICAL:\*\* Heat 510 K/);
+
+    // Secret & env absence guaranteed
+    assert.equal(md.includes(fakeGoogleKey), false);
+    assert.equal(md.includes("top-secret-env-val"), false);
+    assert.equal(md.includes("must-never-appear-in-md"), false);
+    assert.match(md, /\[REDACTED\]/);
+
+    // Verify client-side only (no server export endpoint) & mock server serves /export.js + button
+    const serverSrc = fs.readFileSync(path.join(__dirname, "server.mjs"), "utf8");
+    assert.equal(/\/api\/export/.test(serverSrc), false);
+    const appSrc = fs.readFileSync(path.join(__dirname, "public", "app.js"), "utf8");
+    assert.match(appSrc, /new Blob\(\[markdown\]/);
+    assert.match(appSrc, /URL\.createObjectURL/);
+
+    const srv = await createConsoleServer({
+      port: 0,
+      mock: true,
+      enableWatch: false,
+      probeDispatch: false,
+      telemetryIntervalMs: 60_000,
+    });
+    try {
+      const html = await (await fetch(`${srv.url}/`)).text();
+      assert.match(html, /id="btn-export"/);
+      const exportRes = await fetch(`${srv.url}/export.js`);
+      assert.equal(exportRes.status, 200);
     } finally {
       await srv.close();
     }

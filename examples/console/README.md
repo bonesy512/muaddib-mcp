@@ -8,7 +8,7 @@ A localhost-only, dark industrial conversational web UI for **Muad'Dib (`muaddib
 
 ## Features
 
-- **Left pane (Navigator Chat):** Conversational Gemini function calling with inline tool call cards (tool name, compact args, summary, expandable raw JSON), streaming `watch` alerts as system messages, and high-contrast **Confirm / Cancel** cards for action dry-run previews.
+- **Left pane (Navigator Chat):** Conversational Gemini function calling with inline tool call cards (tool name, compact args, summary, expandable raw JSON), streaming `watch` alerts as system messages, high-contrast **Confirm / Cancel** cards for action dry-run previews, and a client-side **Export .md** button downloading `muaddib-chat-YYYYMMDD-HHMM.md` (timestamped messages, summarized tool cards, confirm outcomes, telemetry snapshot header; zero server storage or secrets).
 - **Right pane (Live Telemetry):** Polls `get_status` and `risk_forecast` every 15 seconds for hull integrity, fuel runway (`[estimate]`), heat vs `overheat_at_k`, cargo fill, risk band (`0–100`), active alerts, top objectives, and near-miss schemas.
 - **Top status bar:** Live connection state, Ghost Protocol dispatch mode (`direct` / `compact` / `mock`), `ACTIONS: OFF (READ-ONLY)` vs `ACTIONS: ON (CONFIRM-GATED)` indicator, Gemini status, and local journal state.
 - **Sequential multi-step confirm flow:** Requests like *"Process Bloom, when complete craft Optic"* plan first, render Step 1's dry-run preview card, wait for your explicit **Confirm** click, report Step 1 completion into chat, and then render Step 2's dry-run preview card for a separate **Confirm** click—never auto-executing.

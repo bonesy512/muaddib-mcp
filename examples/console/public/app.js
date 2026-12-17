@@ -8,6 +8,10 @@
  *   explicit click handler of a Confirm button rendered for a dry-run preview.
  */
 
+import {
+  formatChatLogMarkdown,
+  formatExportFilename,
+} from "./export.js";
 import { createChatScrollController } from "./scroll.js";
 
 const chatStream = document.getElementById("chat-stream");
@@ -15,6 +19,7 @@ const btnJumpLatest = document.getElementById("btn-jump-latest");
 const chatForm = document.getElementById("chat-form");
 const chatInput = document.getElementById("chat-input");
 const btnSend = document.getElementById("btn-send");
+const btnExport = document.getElementById("btn-export");
 const btnReset = document.getElementById("btn-reset");
 const btnRefresh = document.getElementById("btn-refresh");
 const chipSeq = document.getElementById("chip-seq");
@@ -28,6 +33,13 @@ const toolsMeta = document.getElementById("tools-meta");
 
 const toolCardMap = new Map();
 const confirmCardMap = new Map();
+
+// Strictly client-side in-memory log for Markdown export (no server storage).
+let latestState = null;
+let latestTelemetry = null;
+const exportEntries = [];
+const exportToolById = new Map();
+const exportConfirmById = new Map();
 
 const scrollCtrl = createChatScrollController(chatStream, {
   onScrolledUpChange: (isScrolledUp) => {
@@ -68,6 +80,7 @@ function summarizeArgs(args) {
 
 function renderState(state) {
   if (!state) return;
+  latestState = state;
 
   if (state.connected) {
     setPill(
@@ -136,6 +149,7 @@ function setGaugeBar(el, pct, mode = "normal") {
 
 function renderTelemetry(payload) {
   if (!payload) return;
+  latestTelemetry = payload;
   const updatedEl = document.getElementById("telemetry-updated");
   if (payload.updated_at) {
     const t = new Date(payload.updated_at);
@@ -265,6 +279,12 @@ function renderTelemetry(payload) {
 }
 
 function appendChatMessage(msg) {
+  exportEntries.push({
+    kind: "chat",
+    role: msg.role === "user" ? "user" : "assistant",
+    timestamp: msg.timestamp || new Date().toISOString(),
+    text: msg.text || "",
+  });
   const el = document.createElement("div");
   el.className = `msg msg-${msg.role === "user" ? "user" : "assistant"}`;
 
@@ -287,6 +307,12 @@ function appendChatMessage(msg) {
 }
 
 function appendWatchAlert(alert) {
+  exportEntries.push({
+    kind: "watch_alert",
+    timestamp: alert.timestamp || new Date().toISOString(),
+    severity: alert.severity || "alert",
+    message: alert.message || alert.raw || "Watch threshold triggered.",
+  });
   const el = document.createElement("div");
   el.className = `watch-banner ${alert.severity === "critical" ? "critical" : ""}`;
   const tag = document.createElement("span");
@@ -300,6 +326,16 @@ function appendWatchAlert(alert) {
 }
 
 function appendToolCall(call) {
+  const exportRec = {
+    kind: "tool",
+    timestamp: new Date().toISOString(),
+    name: call.name,
+    args: call.args,
+    status: "RUNNING",
+    summary: "",
+  };
+  exportEntries.push(exportRec);
+  exportToolById.set(call.id, exportRec);
   const card = document.createElement("div");
   card.className = "tool-card";
 
@@ -353,6 +389,11 @@ function updateToolResult(res) {
   refs.statusEl.className = `tool-status ${res.isError ? "error" : isDryRun ? "dry-run" : "ok"}`;
   refs.statusEl.textContent = res.isError ? "ERROR" : isDryRun ? "DRY-RUN" : "OK";
   refs.summaryEl.textContent = res.summary || "Done";
+  const exportRec = exportToolById.get(res.id);
+  if (exportRec) {
+    exportRec.status = res.isError ? "ERROR" : isDryRun ? "DRY-RUN" : "OK";
+    exportRec.summary = res.summary || "Done";
+  }
   refs.pre.textContent = JSON.stringify(
     { args: res.args, result: res.result },
     null,
@@ -362,6 +403,16 @@ function updateToolResult(res) {
 }
 
 function appendConfirmCard(data) {
+  const exportConfirm = {
+    kind: "confirm",
+    timestamp: data.created_at || new Date().toISOString(),
+    tool: data.tool,
+    args: data.args,
+    status: data.preview_only ? "preview_only" : "pending",
+    summary: data.can_execute_now ? "awaiting pilot confirmation" : "blocked / preview only",
+  };
+  exportEntries.push(exportConfirm);
+  exportConfirmById.set(data.confirmation_id, exportConfirm);
   const card = document.createElement("div");
   card.className = "confirm-card";
 
@@ -498,6 +549,11 @@ function appendConfirmCard(data) {
 }
 
 function resolveConfirmCard(data) {
+  const exportConfirm = exportConfirmById.get(data.confirmation_id);
+  if (exportConfirm) {
+    exportConfirm.status = data.status || "resolved";
+    exportConfirm.summary = data.summary || data.message || "";
+  }
   const refs = confirmCardMap.get(data.confirmation_id);
   if (!refs) return;
   refs.btnConfirm.disabled = true;
@@ -560,11 +616,32 @@ document.getElementById("quick-prompts").addEventListener("click", (e) => {
   void sendMessage(btn.dataset.prompt);
 });
 
+btnExport?.addEventListener("click", () => {
+  const markdown = formatChatLogMarkdown({
+    state: latestState,
+    telemetry: latestTelemetry,
+    entries: exportEntries,
+    exportedAt: new Date(),
+  });
+  const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = formatExportFilename(new Date());
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+
 btnReset.addEventListener("click", async () => {
   await fetch("/api/reset", { method: "POST" }).catch(() => {});
   chatStream.replaceChildren();
   toolCardMap.clear();
   confirmCardMap.clear();
+  exportEntries.length = 0;
+  exportToolById.clear();
+  exportConfirmById.clear();
   scrollCtrl.jumpToBottom();
 });
 
