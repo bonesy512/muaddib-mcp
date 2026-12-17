@@ -15,6 +15,7 @@ import {
 import { createChatScrollController } from "./scroll.js";
 
 const chatStream = document.getElementById("chat-stream");
+const jumpLatestBar = document.getElementById("jump-latest-bar");
 const btnJumpLatest = document.getElementById("btn-jump-latest");
 const chatForm = document.getElementById("chat-form");
 const chatInput = document.getElementById("chat-input");
@@ -43,7 +44,7 @@ const exportConfirmById = new Map();
 
 const scrollCtrl = createChatScrollController(chatStream, {
   onScrolledUpChange: (isScrolledUp) => {
-    btnJumpLatest?.classList.toggle("hidden", !isScrolledUp);
+    jumpLatestBar?.classList.toggle("hidden", !isScrolledUp);
   },
 });
 
@@ -286,7 +287,8 @@ function appendChatMessage(msg) {
     text: msg.text || "",
   });
   const el = document.createElement("div");
-  el.className = `msg msg-${msg.role === "user" ? "user" : "assistant"}`;
+  const baseRoleClass = msg.role === "user" ? "msg-user" : "msg-assistant";
+  el.className = `msg ${baseRoleClass}${msg.isError ? " msg-error" : ""}`;
 
   const roleRow = document.createElement("div");
   roleRow.className = "msg-role";
@@ -516,12 +518,24 @@ function appendConfirmCard(data) {
       });
       const json = await resp.json();
       if (!resp.ok) {
-        outcomeEl.textContent = `Refused: ${json.error || resp.statusText}`;
+        const msg = `Refused: ${json.error || resp.statusText}`;
+        badge.textContent = "FAILED";
+        btnConfirm.textContent = "Failed";
+        card.classList.add("resolved-failed");
+        outcomeEl.textContent = msg;
         outcomeEl.classList.remove("hidden");
+        exportConfirm.status = "failed";
+        exportConfirm.summary = msg;
       }
     } catch (err) {
-      outcomeEl.textContent = `Confirm error: ${err.message}`;
+      const msg = `Confirm error: ${err.message}`;
+      badge.textContent = "FAILED";
+      btnConfirm.textContent = "Failed";
+      card.classList.add("resolved-failed");
+      outcomeEl.textContent = msg;
       outcomeEl.classList.remove("hidden");
+      exportConfirm.status = "failed";
+      exportConfirm.summary = msg;
     }
   });
 
@@ -558,10 +572,17 @@ function resolveConfirmCard(data) {
   if (!refs) return;
   refs.btnConfirm.disabled = true;
   refs.btnCancel.disabled = true;
-  refs.badge.textContent = String(data.status || "RESOLVED").toUpperCase();
-  refs.card.classList.add(`resolved-${data.status || "cancelled"}`);
+  const statusNorm = String(data.status || "cancelled").toLowerCase();
+  refs.badge.textContent = statusNorm.toUpperCase();
+  refs.btnConfirm.textContent =
+    statusNorm === "executed"
+      ? "Executed"
+      : statusNorm === "cancelled"
+        ? "Cancelled"
+        : "Failed";
+  refs.card.classList.add(`resolved-${statusNorm}`);
   refs.outcomeEl.textContent =
-    data.summary || data.message || `Status: ${data.status}`;
+    data.summary || data.message || `Status: ${statusNorm}`;
   refs.outcomeEl.classList.remove("hidden");
   scrollToBottom();
 }
@@ -582,6 +603,7 @@ async function sendMessage(text) {
       const json = await resp.json().catch(() => ({}));
       appendChatMessage({
         role: "assistant",
+        isError: true,
         timestamp: new Date().toISOString(),
         text: `Error: ${json.error || resp.statusText}`,
       });
@@ -589,6 +611,7 @@ async function sendMessage(text) {
   } catch (err) {
     appendChatMessage({
       role: "assistant",
+      isError: true,
       timestamp: new Date().toISOString(),
       text: `Connection error: ${err.message}`,
     });

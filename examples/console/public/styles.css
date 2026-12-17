@@ -169,7 +169,6 @@ h1 {
   min-height: 0;
   height: 100%;
   overflow: hidden;
-  position: relative;
 }
 
 .telemetry-pane {
@@ -207,7 +206,7 @@ h1 {
   color: var(--muted);
 }
 
-/* Chat stream */
+/* Chat stream — strictly normal block flow so messages/cards never compress or overlap */
 .chat-stream {
   flex: 1 1 0;
   min-height: 0;
@@ -216,26 +215,45 @@ h1 {
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
   padding: 16px 20px;
+  display: block;
+}
+
+.chat-stream > * {
+  position: static;
+  float: none;
+  height: auto;
+}
+
+.chat-stream > * + * {
+  margin-top: 12px;
+}
+
+/* Normal-flow jump-to-latest bar (zero absolute positioning, never overlaps chat cards) */
+.jump-latest-bar {
+  flex-shrink: 0;
   display: flex;
-  flex-direction: column;
-  gap: 12px;
+  justify-content: flex-end;
+  align-items: center;
+  padding: 6px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-3);
 }
 
 .jump-latest {
-  position: absolute;
-  right: 22px;
-  bottom: 132px;
-  z-index: 10;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.55);
+  padding: 5px 12px;
+  font-size: 0.76rem;
 }
 
 .sys-intro {
+  display: block;
+  width: 100%;
   padding: 12px 14px;
   border-radius: 6px;
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--muted);
   font-size: 0.86rem;
+  overflow-wrap: anywhere;
 }
 
 .sys-intro strong {
@@ -249,12 +267,15 @@ h1 {
 }
 
 .msg {
+  display: block;
+  width: fit-content;
   max-width: 86%;
   padding: 10px 14px;
   border-radius: 6px;
   border: 1px solid var(--border);
   white-space: pre-wrap;
   word-break: break-word;
+  overflow-wrap: anywhere;
   font-size: 0.9rem;
 }
 
@@ -270,19 +291,28 @@ h1 {
 }
 
 .msg-user {
-  align-self: flex-end;
+  margin-left: auto;
+  margin-right: 0;
   background: #172330;
   border-color: rgba(88, 166, 255, 0.35);
 }
 
 .msg-assistant {
-  align-self: flex-start;
+  margin-left: 0;
+  margin-right: auto;
   background: var(--surface);
+}
+
+.msg-error {
+  border-color: rgba(224, 82, 82, 0.55);
+  border-left: 3px solid var(--crimson);
+  background: rgba(224, 82, 82, 0.08);
 }
 
 /* Watch alerts streamed into chat */
 .watch-banner {
-  align-self: stretch;
+  display: block;
+  width: 100%;
   padding: 9px 12px;
   border-radius: 6px;
   font-family: var(--mono);
@@ -292,6 +322,8 @@ h1 {
   border-top: 1px solid rgba(217, 155, 67, 0.3);
   border-right: 1px solid rgba(217, 155, 67, 0.3);
   border-bottom: 1px solid rgba(217, 155, 67, 0.3);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .watch-banner.critical {
@@ -307,7 +339,8 @@ h1 {
 
 /* Tool call cards */
 .tool-card {
-  align-self: stretch;
+  display: block;
+  width: 100%;
   max-width: 92%;
   border: 1px solid var(--border);
   border-left: 3px solid var(--blue);
@@ -315,10 +348,13 @@ h1 {
   background: var(--surface-3);
   padding: 9px 12px;
   font-size: 0.82rem;
+  overflow-wrap: anywhere;
 }
 
 .tool-card.error {
-  border-left-color: var(--crimson);
+  border-color: rgba(224, 82, 82, 0.45);
+  border-left: 3px solid var(--crimson);
+  background: rgba(224, 82, 82, 0.06);
 }
 
 .tool-card.dry-run {
@@ -342,6 +378,8 @@ h1 {
 .tool-args {
   color: var(--muted);
   font-size: 0.76rem;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .tool-status {
@@ -350,6 +388,7 @@ h1 {
   border-radius: 3px;
   border: 1px solid var(--border);
   background: var(--surface);
+  flex-shrink: 0;
 }
 
 .tool-status.ok {
@@ -371,6 +410,8 @@ h1 {
   margin: 6px 0 4px;
   color: var(--text);
   font-size: 0.84rem;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .tool-card details {
@@ -390,7 +431,7 @@ h1 {
   border-radius: 4px;
   background: #080c10;
   border: 1px solid var(--border);
-  overflow-x: auto;
+  overflow: auto;
   max-height: 260px;
   font-family: var(--mono);
   font-size: 0.75rem;
@@ -399,28 +440,39 @@ h1 {
 
 /* Action Confirm Card */
 .confirm-card {
-  align-self: stretch;
+  display: block;
+  width: 100%;
   max-width: 92%;
   border: 1px solid var(--amber);
   border-left: 4px solid var(--amber);
   border-radius: 6px;
   background: linear-gradient(180deg, rgba(217, 155, 67, 0.1) 0%, var(--surface) 100%);
   padding: 12px 14px;
+  overflow-wrap: anywhere;
 }
 
 .confirm-card.resolved-executed {
   border-color: var(--teal);
+  border-left-color: var(--teal);
   background: linear-gradient(180deg, rgba(63, 185, 152, 0.08) 0%, var(--surface) 100%);
 }
 
-.confirm-card.resolved-cancelled,
-.confirm-card.resolved-failed {
+.confirm-card.resolved-cancelled {
   border-color: var(--border-hi);
-  opacity: 0.86;
+  border-left-color: var(--border-hi);
+  background: var(--surface-3);
+}
+
+.confirm-card.resolved-failed,
+.confirm-card.resolved-refused {
+  border-color: rgba(224, 82, 82, 0.55);
+  border-left-color: var(--crimson);
+  background: linear-gradient(180deg, rgba(224, 82, 82, 0.1) 0%, var(--surface) 100%);
 }
 
 .confirm-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -431,11 +483,26 @@ h1 {
   margin-bottom: 8px;
 }
 
+.confirm-card.resolved-executed .confirm-header {
+  color: var(--teal);
+}
+
+.confirm-card.resolved-cancelled .confirm-header {
+  color: var(--muted);
+}
+
+.confirm-card.resolved-failed .confirm-header,
+.confirm-card.resolved-refused .confirm-header {
+  color: var(--crimson);
+}
+
 .confirm-grid {
   display: grid;
   gap: 6px;
   font-size: 0.84rem;
   margin-bottom: 10px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .confirm-grid ul {
@@ -451,6 +518,8 @@ h1 {
   color: #f6b3b3;
   font-size: 0.82rem;
   margin-bottom: 10px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .confirm-actions {
@@ -465,6 +534,17 @@ h1 {
   font-family: var(--mono);
   font-size: 0.78rem;
   color: var(--teal);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.confirm-card.resolved-cancelled .confirm-outcome {
+  color: var(--muted);
+}
+
+.confirm-card.resolved-failed .confirm-outcome,
+.confirm-card.resolved-refused .confirm-outcome {
+  color: #f6b3b3;
 }
 
 /* Quick prompts & composer */
@@ -475,6 +555,7 @@ h1 {
   padding: 8px 16px;
   border-top: 1px solid var(--border);
   background: var(--surface-3);
+  flex-shrink: 0;
 }
 
 .chip {
@@ -574,7 +655,7 @@ h1 {
   background: var(--crimson-soft);
 }
 
-/* Telemetry sidebar */
+/* Telemetry sidebar — normal block flow so cards never compress or overlap */
 .telemetry-scroll {
   flex: 1 1 0;
   min-height: 0;
@@ -583,9 +664,15 @@ h1 {
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
   padding: 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
+  display: block;
+}
+
+.telemetry-scroll > * {
+  position: static;
+}
+
+.telemetry-scroll > * + * {
+  margin-top: 12px;
 }
 
 .card {

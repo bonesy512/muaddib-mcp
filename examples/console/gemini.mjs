@@ -138,8 +138,14 @@ export function enforceModelToolPolicy(name, rawArgs, { actionsEnabled }) {
  */
 export function summarizeToolResult(name, parsed, isError) {
   if (isError || parsed?.error) {
-    const code = parsed?.error?.code ?? "error";
-    const msg = parsed?.error?.message ?? "Tool returned an error.";
+    const code = parsed?.error?.code ?? (parsed?.aborted ? "aborted" : "error");
+    const msg =
+      parsed?.error?.message ??
+      parsed?.abort_reason ??
+      (Array.isArray(parsed?.blocking_reasons) ? parsed.blocking_reasons[0] : null) ??
+      parsed?.note ??
+      parsed?.text ??
+      "Tool returned an error.";
     return `${code}: ${msg}`;
   }
   if (!parsed || typeof parsed !== "object") {
@@ -174,13 +180,29 @@ export function summarizeToolResult(name, parsed, isError) {
       if (parsed.mode === "dry_run") {
         return `DRY-RUN: ${parsed.plan?.target ?? "craft"} (${parsed.can_execute_now ? "ready for confirm" : "blocked"})`;
       }
-      if (parsed.mode === "executed") {
+      if (parsed.mode === "executed" && !parsed.aborted) {
         return `EXECUTED: ${parsed.completed_steps?.length ?? 0} step(s) completed, 0 fuel consumed`;
+      }
+      if (parsed.aborted || parsed.executed === false) {
+        const reason =
+          parsed.abort_reason ||
+          (Array.isArray(parsed.blocking_reasons) && parsed.blocking_reasons[0]) ||
+          parsed.note ||
+          "Execution stopped before completion.";
+        return `FAILED: ${reason}`;
       }
       return `Mode: ${parsed.mode ?? "unknown"}`;
     case "raise_shield":
       if (parsed.mode === "dry_run") {
         return `DRY-RUN: raise_shield (${parsed.can_execute_now ? "ready" : "blocked"})`;
+      }
+      if (parsed.aborted || parsed.executed === false) {
+        const reason =
+          parsed.abort_reason ||
+          (Array.isArray(parsed.blocking_reasons) && parsed.blocking_reasons[0]) ||
+          parsed.note ||
+          "Shield activation did not execute.";
+        return `FAILED: ${reason}`;
       }
       return `Mode: ${parsed.mode ?? "unknown"}`;
     case "mine":
@@ -350,13 +372,35 @@ export class ConsoleSession {
 
     const callId = crypto.randomUUID();
     this.emit("tool_call", { id: callId, name, args: finalArgs });
-    const res = await this.mcp.callTool(name, finalArgs);
-    const summary = summarizeToolResult(name, res.parsed, res.isError);
+    let res;
+    try {
+      res = await this.mcp.callTool(name, finalArgs);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const errPayload = {
+        error: {
+          code: "tool_error",
+          message,
+          retryable: false,
+        },
+      };
+      res = {
+        isError: true,
+        parsed: errPayload,
+        rawText: JSON.stringify(errPayload),
+      };
+    }
+    const isError = Boolean(
+      res.isError ||
+        res.parsed?.error ||
+        (allowConfirmed && (res.parsed?.aborted === true || res.parsed?.executed === false)),
+    );
+    const summary = summarizeToolResult(name, res.parsed, isError);
     this.emit("tool_result", {
       id: callId,
       name,
       args: finalArgs,
-      isError: res.isError,
+      isError,
       summary,
       result: res.parsed,
     });
@@ -364,14 +408,14 @@ export class ConsoleSession {
     let confirmation = null;
     if (
       !allowConfirmed &&
-      !res.isError &&
+      !isError &&
       ACTION_TOOL_NAMES.has(name) &&
       (res.parsed?.mode === "dry_run" || res.parsed?.mode === "preview_only")
     ) {
       confirmation = this.createConfirmationCard(name, finalArgs, res.parsed);
     }
 
-    return { ...res, confirmation };
+    return { ...res, isError, confirmation };
   }
 
   /**
@@ -555,14 +599,20 @@ export class ConsoleSession {
     const outcome = await this.invokeToolWithCards(record.tool, confirmedArgs, {
       allowConfirmed: true,
     });
-    record.status = outcome.isError ? "failed" : "executed";
+    const didFail = Boolean(
+      outcome.isError ||
+        outcome.parsed?.error ||
+        outcome.parsed?.aborted === true ||
+        outcome.parsed?.executed === false,
+    );
+    record.status = didFail ? "failed" : "executed";
 
     this.emit("confirm_resolved", {
       confirmation_id: confirmationId,
       tool: record.tool,
       status: record.status,
       result: outcome.parsed,
-      summary: summarizeToolResult(record.tool, outcome.parsed, outcome.isError),
+      summary: summarizeToolResult(record.tool, outcome.parsed, didFail),
     });
 
     const completionReport =

@@ -397,7 +397,7 @@ export async function createConsoleServer(options = {}) {
     } catch (err) {
       const code = typeof err?.statusCode === "number" ? err.statusCode : 500;
       const message = err instanceof Error ? err.message : String(err);
-      broadcast("error", { message });
+      broadcast("server_error", { message });
       sendJson(res, code, { error: message });
     }
   });

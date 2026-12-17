@@ -49,10 +49,10 @@ export function createChatScrollController(el, options = {}) {
     },
     jumpToBottom() {
       pinnedToBottom = true;
+      notify();
       if (el) {
         el.scrollTop = el.scrollHeight;
       }
-      notify();
     },
   };
 }

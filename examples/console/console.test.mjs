@@ -630,4 +630,130 @@ describe("Muad'Dib Console — bridge, safety gating, and sequential confirm flo
       await srv.close();
     }
   });
+
+  it("stacks chat messages and cards strictly in normal block flow with zero absolute positioning and preserves failed cards in sequence across long chat history", async () => {
+    const css = fs.readFileSync(
+      path.join(__dirname, "public", "styles.css"),
+      "utf8",
+    );
+    const html = fs.readFileSync(
+      path.join(__dirname, "public", "index.html"),
+      "utf8",
+    );
+    const appJs = fs.readFileSync(
+      path.join(__dirname, "public", "app.js"),
+      "utf8",
+    );
+
+    // 1. Zero absolute/fixed positioning anywhere in Console CSS.
+    assert.equal(
+      /position\s*:\s*(?:absolute|fixed)\b/i.test(css),
+      false,
+      "styles.css must not use position: absolute or position: fixed",
+    );
+
+    // 2. Chat stream uses normal block flow with static children and explicit vertical spacing.
+    assert.match(css, /\.chat-stream\s*\{[\s\S]*?display:\s*block;/);
+    assert.match(css, /\.chat-stream\s*>\s*\*\s*\{[\s\S]*?position:\s*static;/);
+    assert.match(css, /\.chat-stream\s*>\s*\*\s*\+\s*\*\s*\{[\s\S]*?margin-top:\s*12px;/);
+
+    // 3. Jump-to-latest lives in a normal-flow flex-shrink:0 bar outside #chat-stream.
+    assert.match(html, /<div class="jump-latest-bar hidden" id="jump-latest-bar">/);
+    assert.match(css, /\.jump-latest-bar\s*\{[\s\S]*?flex-shrink:\s*0;/);
+
+    // 4. Client code never detaches or reorders failed cards out of sequence.
+    assert.equal(/insertBefore|prepend|removeChild/.test(appJs), false);
+    assert.match(appJs, /card\.classList\.add\("resolved-failed"\)/);
+
+    // 5. Long mock session with mixed ok, failed tool, cancelled confirm, and failed confirm cards preserves exact chronological order.
+    const events = [];
+    let callCount = 0;
+    const mockMcp = {
+      actionsEnabled: true,
+      getTools() {
+        return [
+          { name: "get_status", description: "Status", inputSchema: { type: "object", properties: {} } },
+          { name: "craft", description: "Craft", inputSchema: { type: "object", properties: { target: { type: "string" }, confirm: { type: "boolean" } } } },
+        ];
+      },
+      async callTool(name, args) {
+        callCount++;
+        if (name === "get_status" && callCount % 3 === 0) {
+          return {
+            isError: true,
+            parsed: { error: { code: "api_disabled", message: "Simulated failure in mid-stream", retryable: false } },
+            rawText: "{}",
+          };
+        }
+        if (name === "craft" && args.confirm !== true) {
+          return {
+            isError: false,
+            parsed: {
+              tool: "craft",
+              mode: "dry_run",
+              executed: false,
+              confirm_required: true,
+              can_execute_now: true,
+              what_would_happen: [`Craft ${args.target}`],
+              plan: { target: args.target },
+            },
+            rawText: "{}",
+          };
+        }
+        if (name === "craft" && args.confirm === true) {
+          return {
+            isError: true,
+            parsed: { error: { code: "capability_unavailable", message: "Simulated craft execution failure", retryable: false } },
+            rawText: "{}",
+          };
+        }
+        return {
+          isError: false,
+          parsed: { ship: { hull_percent: 100, fuel_hours_remaining: 6.2 }, alerts: [] },
+          rawText: "{}",
+        };
+      },
+    };
+
+    const session = new ConsoleSession({
+      mcp: mockMcp,
+      apiKey: "",
+      emit: (event, data) => events.push({ event, data }),
+    });
+
+    // Run 8 turns mixing normal reads, a failed mid-stream tool call, and a failed confirm execution.
+    for (let i = 1; i <= 6; i++) {
+      await session.handleUserMessage("status");
+    }
+    await session.handleUserMessage("preview craft Optic");
+    const confirmEv = events.find((e) => e.event === "confirm_required");
+    assert.ok(confirmEv);
+    const confirmOutcome = await session.confirmPendingAction(confirmEv.data.confirmation_id);
+    assert.equal(confirmOutcome.status, "failed");
+    await session.handleUserMessage("status");
+
+    // Verify failed tool card events stay strictly bound to their original tool_call id in sequence.
+    const failedToolResultIdx = events.findIndex(
+      (e) => e.event === "tool_result" && e.data.isError === true && e.data.name === "get_status",
+    );
+    assert.ok(failedToolResultIdx > 0, "expected a failed get_status tool_result in sequence");
+    const failedToolId = events[failedToolResultIdx].data.id;
+    const matchingCallIdx = events.findIndex(
+      (e) => e.event === "tool_call" && e.data.id === failedToolId,
+    );
+    assert.equal(
+      matchingCallIdx,
+      failedToolResultIdx - 1,
+      "failed tool_result must immediately follow its original tool_call",
+    );
+
+    // Verify failed confirm card resolves with original confirmation_id and is followed by assistant summary.
+    const resolvedIdx = events.findIndex(
+      (e) => e.event === "confirm_resolved" && e.data.confirmation_id === confirmEv.data.confirmation_id,
+    );
+    assert.ok(resolvedIdx > 0);
+    assert.equal(events[resolvedIdx].data.status, "failed");
+    assert.equal(events[resolvedIdx + 1].event, "chat_message");
+    assert.match(events[resolvedIdx + 1].data.text, /Action craft failed/);
+  });
 });
